@@ -1,7 +1,7 @@
 {
   "name": "@eraserlabs/layout",
   "version": "0.5.2",
-  "description": "Eraser's layout geometry and corridor connection router.",
+  "description": "Eraser's layout geometry and orthogonal connection router.",
   "type": "module",
   "license": "MIT",
   "engines": {

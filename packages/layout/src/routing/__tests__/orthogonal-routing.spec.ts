@@ -1,0 +1,505 @@
+import { describe, expect, it } from 'vitest';
+import { LayoutManager } from '../../LayoutManager.js';
+import type { LayoutEntity, XYPoint } from '../../types.js';
+import { executeOrthogonalRouting } from '../orthogonal/execute.js';
+import type { OrthogonalRoutingRequest } from '../orthogonal/types.js';
+
+function makeManager(entities: LayoutEntity[]): LayoutManager {
+  return new LayoutManager({ entities, connections: [] });
+}
+
+function isOrthogonal(pts: readonly XYPoint[]): boolean {
+  if (pts.length < 2) {
+    return false;
+  }
+  for (let i = 0; i + 1 < pts.length; i += 1) {
+    const dx = Math.abs(pts[i + 1].x - pts[i].x);
+    const dy = Math.abs(pts[i + 1].y - pts[i].y);
+    if (dx > 1e-4 && dy > 1e-4) {
+      return false;
+    }
+    if (dx <= 1e-4 && dy <= 1e-4) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function segmentPiercesBox(a: XYPoint, b: XYPoint, box: LayoutEntity): boolean {
+  const eps = 1e-4;
+  if (Math.abs(a.x - b.x) <= eps) {
+    return (
+      a.x > box.x + eps &&
+      a.x < box.x + box.width - eps &&
+      Math.min(Math.max(a.y, b.y), box.y + box.height) - Math.max(Math.min(a.y, b.y), box.y) > eps
+    );
+  }
+  return (
+    a.y > box.y + eps &&
+    a.y < box.y + box.height - eps &&
+    Math.min(Math.max(a.x, b.x), box.x + box.width) - Math.max(Math.min(a.x, b.x), box.x) > eps
+  );
+}
+
+function routesAvoidObstacles(
+  routes: readonly (readonly XYPoint[])[],
+  entities: readonly LayoutEntity[],
+  requests: readonly OrthogonalRoutingRequest[],
+): boolean {
+  for (let r = 0; r < routes.length; r += 1) {
+    const pts = routes[r];
+    if (!isOrthogonal(pts)) {
+      return false;
+    }
+    const req = requests[r];
+    const fromIdx = req.from.kind === 'point' ? -1 : req.from.entityIndex;
+    const toIdx = req.to.kind === 'point' ? -1 : req.to.entityIndex;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      for (let e = 0; e < entities.length; e += 1) {
+        if (entities[e].isContainer) {
+          continue;
+        }
+        if (i === 0 && e === fromIdx) {
+          continue;
+        }
+        if (i === pts.length - 2 && e === toIdx) {
+          continue;
+        }
+        if (segmentPiercesBox(pts[i], pts[i + 1], entities[e])) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+describe('orthogonal channel-skeleton routing', () => {
+  it('solves the blocked-center tall shape counterexample with a straight upper route', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 0, y: 0, width: 60, height: 220 },
+      { id: 'B', x: 100, y: 70, width: 60, height: 80 },
+      { id: 'C', x: 240, y: 0, width: 60, height: 60 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 2, face: 'left' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    expect(res.routes[0].length).toBe(2);
+    expect(res.routes[0][0].y).toBeLessThan(70);
+  });
+
+  it('routes cleanly through a narrow 10px physical gap', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'src', x: 0, y: 50, width: 50, height: 50 },
+      { id: 'topWall', x: 100, y: 0, width: 60, height: 70 },
+      { id: 'botWall', x: 100, y: 80, width: 60, height: 70 },
+      { id: 'dst', x: 220, y: 50, width: 50, height: 50 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 3, face: 'left' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    expect(res.routes[0][0].y).toBeGreaterThan(70);
+    expect(res.routes[0][0].y).toBeLessThan(80);
+  });
+
+  it('produces a mirrored, bend-aligned 3-way fan without crossings', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'root', x: 160, y: 0, width: 80, height: 50 },
+      { id: 'left', x: 0, y: 160, width: 80, height: 50 },
+      { id: 'mid', x: 160, y: 160, width: 80, height: 50 },
+      { id: 'right', x: 320, y: 160, width: 80, height: 50 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'down' },
+        to: { entityIndex: 1, face: 'up' },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 0, face: 'down' },
+        to: { entityIndex: 2, face: 'up' },
+      },
+      {
+        requestIndex: 2,
+        from: { entityIndex: 0, face: 'down' },
+        to: { entityIndex: 3, face: 'up' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'fast' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+
+    const px0 = res.routes[0][0].x;
+    const px1 = res.routes[1][0].x;
+    const px2 = res.routes[2][0].x;
+    expect(px0).toBeLessThan(px1);
+    expect(px1).toBeLessThan(px2);
+    expect(Math.abs((px0 + px2) / 2 - 200)).toBeLessThanOrEqual(2);
+    expect(Math.abs(px1 - 200)).toBeLessThanOrEqual(2);
+
+    expect(res.routes[0].length).toBe(4);
+    expect(res.routes[2].length).toBe(4);
+    expect(Math.abs(res.routes[0][1].y - res.routes[2][1].y)).toBeLessThanOrEqual(2);
+  });
+
+  it('separates parallel labeled lines cleanly and places labels on-line', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 0, y: 0, width: 80, height: 120 },
+      { id: 'B', x: 260, y: 0, width: 80, height: 120 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        labelSize: { width: 50, height: 18 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        labelSize: { width: 50, height: 18 },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(Math.abs(res.routes[0][0].y - res.routes[1][0].y)).toBeGreaterThanOrEqual(8);
+    expect(res.labels.length).toBe(2);
+    expect(res.labels.every((l) => l.state === 'on-line')).toBe(true);
+    expect(res.labels.every((l) => l.collisions.label === 0 && l.collisions.entity === 0)).toBe(
+      true,
+    );
+  });
+
+  it('preserves adoptedPoints incumbents verbatim during live drag', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 0, y: 0, width: 60, height: 60 },
+      { id: 'B', x: 200, y: 0, width: 60, height: 60 },
+      { id: 'C', x: 0, y: 100, width: 60, height: 60 },
+      { id: 'D', x: 200, y: 100, width: 60, height: 60 },
+    ];
+    const adopted: [number, number][] = [
+      [60, 30],
+      [200, 30],
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        adoptedPoints: adopted,
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 2, face: 'right' },
+        to: { entityIndex: 3, face: 'left' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'fast' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(res.routes[0]).toEqual([
+      { x: 60, y: 30 },
+      { x: 200, y: 30 },
+    ]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+  });
+
+  it('keeps authored tracks exact when opposite faces are offset by 1px', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 19, y: 0, width: 60, height: 50 },
+      { id: 'B', x: 20, y: 120, width: 60, height: 50 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'down', authoredTrack: 49 },
+        to: { entityIndex: 1, face: 'up', authoredTrack: 50 },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    expect(res.routes[0][0].x).toBe(49);
+    expect(res.routes[0][res.routes[0].length - 1].x).toBe(50);
+  });
+
+  it('orders antiparallel Z-pairs with consistent chirality and zero crossings', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 0, y: 0, width: 80, height: 80 },
+      { id: 'B', x: 260, y: 140, width: 80, height: 80 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 1, face: 'left' },
+        to: { entityIndex: 0, face: 'right' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'fast' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    expect(countProperCrossings(res.routes[0], res.routes[1])).toBe(0);
+  });
+
+  it('keeps interior bends strictly off container borders (zero touching-cap)', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'G1', x: 0, y: 0, width: 200, height: 180, isContainer: true },
+      { id: 'A', x: 20, y: 60, width: 60, height: 60, containerId: 'G1' },
+      { id: 'Blocker', x: 120, y: 60, width: 60, height: 60, containerId: 'G1' },
+      { id: 'G2', x: 280, y: 0, width: 160, height: 180, isContainer: true },
+      { id: 'B', x: 310, y: 60, width: 100, height: 60, containerId: 'G2' },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'right' },
+        to: { entityIndex: 4, face: 'left' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    const pts = res.routes[0];
+    for (let i = 1; i + 1 < pts.length; i += 1) {
+      const p = pts[i];
+      for (const c of entities.filter((e) => e.isContainer)) {
+        const onVerticalWall =
+          (Math.abs(p.x - c.x) < 0.5 || Math.abs(p.x - (c.x + c.width)) < 0.5) &&
+          p.y >= c.y - 2 &&
+          p.y <= c.y + c.height + 2;
+        const onHorizontalWall =
+          (Math.abs(p.y - c.y) < 0.5 || Math.abs(p.y - (c.y + c.height)) < 0.5) &&
+          p.x >= c.x - 2 &&
+          p.x <= c.x + c.width + 2;
+        expect(onVerticalWall || onHorizontalWall).toBe(false);
+      }
+    }
+  });
+
+  it('keeps narrow child ports centered when connecting to a wide container face', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'WideGroup', x: 0, y: 0, width: 600, height: 120, isContainer: true },
+      { id: 'Inner', x: 40, y: 30, width: 80, height: 60, containerId: 'WideGroup' },
+      { id: 'Child', x: 460, y: 220, width: 80, height: 60 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'down' },
+        to: { entityIndex: 2, face: 'up' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'fast' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    const endPt = res.routes[0][res.routes[0].length - 1];
+    expect(Math.abs(endPt.x - 500)).toBeLessThanOrEqual(6);
+  });
+
+  it('avoids container group titles when routing around an obstacle', () => {
+    const entities: LayoutEntity[] = [
+      {
+        id: 'G',
+        x: 0,
+        y: 0,
+        width: 360,
+        height: 220,
+        isContainer: true,
+        textPlacement: { relativeX: 20, relativeY: 8, width: 160, height: 24 },
+      },
+      { id: 'A', x: 20, y: 80, width: 60, height: 60, containerId: 'G' },
+      { id: 'Mid', x: 150, y: 60, width: 60, height: 90, containerId: 'G' },
+      { id: 'B', x: 280, y: 80, width: 60, height: 60, containerId: 'G' },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'right' },
+        to: { entityIndex: 3, face: 'left' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    const titleBox: LayoutEntity = { id: 'title', x: 20, y: 8, width: 160, height: 24 };
+    const pts = res.routes[0];
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      expect(segmentPiercesBox(pts[i], pts[i + 1], titleBox)).toBe(false);
+    }
+  });
+
+  it('keeps a forced-crossing multi-bend shared trunk to at most 1 crossing (no braiding)', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'S1', x: 300, y: 0, width: 60, height: 50 },
+      { id: 'S2', x: 220, y: 0, width: 60, height: 50 },
+      { id: 'Wall', x: 100, y: 110, width: 120, height: 80 },
+      { id: 'T1', x: 0, y: 260, width: 60, height: 50 },
+      { id: 'T2', x: 80, y: 260, width: 60, height: 50 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'down' },
+        to: { entityIndex: 3, face: 'up' },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 1, face: 'down' },
+        to: { entityIndex: 4, face: 'up' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    expect(countProperCrossings(res.routes[0], res.routes[1])).toBeLessThanOrEqual(1);
+  });
+
+  it('routes staggered opposing faces across a 30px gap with a clean 2-bend Z-jog (no U-hook)', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'G', x: 0, y: 0, width: 420, height: 260, isContainer: true },
+      { id: 'A', x: 60, y: 140, width: 50, height: 50, containerId: 'G' },
+      { id: 'B', x: 210, y: 60, width: 50, height: 50, containerId: 'G' },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'up' },
+        to: { entityIndex: 2, face: 'down' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    expect(res.routes[0].length).toBe(4);
+    expect(res.routes[0][1].y).toBeGreaterThan(110);
+    expect(res.routes[0][1].y).toBeLessThan(140);
+  });
+
+  it('quantizes tight 1px gaps and fractional parallel label sizes to exact integer pixels', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 0, y: 0, width: 80, height: 120 },
+      { id: 'B', x: 260, y: 0, width: 80, height: 120 },
+      { id: 'Top', x: 100, y: 0, width: 60, height: 59 },
+      { id: 'Bot', x: 100, y: 60, width: 60, height: 60 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        labelSize: { width: 48.5, height: 15.4 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        labelSize: { width: 48.5, height: 15.4 },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    for (const pts of res.routes) {
+      for (const p of pts) {
+        expect(Number.isInteger(p.x)).toBe(true);
+        expect(Number.isInteger(p.y)).toBe(true);
+      }
+    }
+    for (const label of res.labels) {
+      expect(Number.isInteger(label.rect.x)).toBe(true);
+      expect(Number.isInteger(label.rect.y)).toBe(true);
+    }
+  });
+
+  it('fails fast with zero A* expansions when a dragged point endpoint sits inside an obstacle', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'A', x: 0, y: 0, width: 60, height: 60 },
+      { id: 'Box', x: 160, y: 0, width: 80, height: 80 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { kind: 'point', x: 200, y: 40 },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'fast' });
+    expect(res.failedRequestIndexes).toEqual([0]);
+    expect(res.diagnostics.expandedStates).toBe(0);
+  });
+
+  it('does not attach a single unpinned leaf port to a 3px corner overhang sliver when the face center has headroom', () => {
+    // Mirrors pp-spanning-footer: `c_llm` overhangs `c_iface` above it by 3px (`1523` vs `1520`)
+    // with a 20px vertical gap above `c_llm`. The route from `c_orch.left -> c_llm.up` must not
+    // jam into the 3px corner sliver at x=1522; it should enter near the center of `c_llm.up`.
+    const entities: LayoutEntity[] = [
+      { id: 'c_iface', x: 1250, y: 180, width: 270, height: 150 },
+      { id: 'c_orch', x: 1550, y: 180, width: 270, height: 150 },
+      { id: 'c_llm', x: 1250, y: 350, width: 273, height: 150 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'left' },
+        to: { entityIndex: 2, face: 'up' },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+    const endPt = res.routes[0][res.routes[0].length - 1];
+    expect(endPt.y).toBe(350);
+    // Must stay comfortably inside c_llm.up [1250, 1523] near center (~1386), never hugging 1522.
+    expect(endPt.x).toBeGreaterThanOrEqual(1300);
+    expect(endPt.x).toBeLessThanOrEqual(1470);
+  });
+});
+
+function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {
+  let count = 0;
+  for (let i = 0; i + 1 < a.length; i += 1) {
+    const a1 = a[i];
+    const a2 = a[i + 1];
+    const aHoriz = Math.abs(a1.y - a2.y) <= 1e-4;
+    for (let j = 0; j + 1 < b.length; j += 1) {
+      const b1 = b[j];
+      const b2 = b[j + 1];
+      const bHoriz = Math.abs(b1.y - b2.y) <= 1e-4;
+      if (aHoriz === bHoriz) {
+        continue;
+      }
+      const h1 = aHoriz ? a1 : b1;
+      const h2 = aHoriz ? a2 : b2;
+      const v1 = aHoriz ? b1 : a1;
+      const v2 = aHoriz ? b2 : a2;
+      if (
+        v1.x > Math.min(h1.x, h2.x) + 1e-4 &&
+        v1.x < Math.max(h1.x, h2.x) - 1e-4 &&
+        h1.y > Math.min(v1.y, v2.y) + 1e-4 &&
+        h1.y < Math.max(v1.y, v2.y) - 1e-4
+      ) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}

@@ -13,7 +13,7 @@ import {
   storedEndpoint,
 } from './points.js';
 import { hasMeasuredLabel, resolveConnectionLabelRelativePlacement } from './textPlacements.js';
-import { outwardSign } from './corridor/geometry.js';
+import { outwardSign } from './geometry.js';
 import type { Point, RelativePortPosition, RoutedConnectionChange } from './types.js';
 
 const FALLBACK_DETOUR_SIZE = 20;

@@ -9,7 +9,7 @@ import type {
   PositionProps,
   XYPoint,
 } from '../types.js';
-import { facePlane, travelSpanOf } from './corridor/geometry.js';
+import { facePlane, travelSpanOf } from './geometry.js';
 import { spansOverlap } from './measure/geometry.js';
 import { authoredEndpointFace } from './points.js';
 

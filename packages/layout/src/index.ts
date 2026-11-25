@@ -12,10 +12,10 @@ export { COMMIT_REPAIR, isDirectConnection, routeConnections } from './routing/r
 export type {
   ConnectionRoutingRequest,
   EndpointPins,
+  RepairPolicy,
   RouteConnectionsArgs,
   RoutingResult,
 } from './routing/routeConnections.js';
-export type { RepairPolicy } from './routing/executeCorridorRouting.js';
 export { anchorFromStored, resolveManualLabel } from './routing/manualLabelAnchor.js';
 
 // arc geometry

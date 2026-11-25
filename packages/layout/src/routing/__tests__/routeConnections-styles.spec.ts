@@ -2,7 +2,7 @@ import { vi } from 'vitest';
 import { LayoutManager } from '../../LayoutManager.js';
 import type { LayoutConnection, LayoutEntity, NewConnection } from '../../types.js';
 import { COMMIT_REPAIR, routeConnections } from '../routeConnections.js';
-import * as execution from '../executeCorridorRouting.js';
+import * as execution from '../orthogonal/execute.js';
 import { anchorFromStored, resolveManualLabel } from '../manualLabelAnchor.js';
 import { absoluteConnectionPoints as absolute } from '../points.js';
 
@@ -41,8 +41,8 @@ describe('routeConnections style dispatch', () => {
     }
   });
 
-  it('a straight connection with no path runs centre to centre and never enters the corridor search', () => {
-    const corridor = vi.spyOn(execution, 'executeCorridorRouting');
+  it('a straight connection with no path runs centre to centre and never enters orthogonal search', () => {
+    const orthogonal = vi.spyOn(execution, 'executeOrthogonalRouting');
     const layout = layoutWith([box('a', 0, 0), box('b', 300, 0)]);
     const { updates, fallbacks } = routeConnections({
       layoutManager: layout,
@@ -54,7 +54,7 @@ describe('routeConnections style dispatch', () => {
       [300, 30],
     ]);
     expect(fallbacks.size).toBe(0);
-    expect(corridor).not.toHaveBeenCalled();
+    expect(orthogonal).not.toHaveBeenCalled();
   });
 
   it("an arc's bound ends keep their fixed anchors when an entity moves, and its bend is kept", () => {
@@ -200,8 +200,8 @@ describe('routeConnections style dispatch', () => {
     expect(label.y + 8).toBeCloseTo(expected.center[1], 6);
   });
 
-  it('a manual elbow label follows the fallback route when corridor routing fails', () => {
-    vi.spyOn(execution, 'executeCorridorRouting').mockImplementation(() => {
+  it('a manual elbow label follows the fallback route when orthogonal routing fails', () => {
+    vi.spyOn(execution, 'executeOrthogonalRouting').mockImplementation(() => {
       throw new Error('routing failure');
     });
     vi.spyOn(console, 'error').mockImplementation(() => undefined);

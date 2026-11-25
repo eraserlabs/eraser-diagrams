@@ -169,10 +169,6 @@ export function spanLength(span: AxisSpan): number {
   return span[1] - span[0];
 }
 
-export function spansEqual(left: AxisSpan, right: AxisSpan, epsilon: number): boolean {
-  return Math.abs(left[0] - right[0]) <= epsilon && Math.abs(left[1] - right[1]) <= epsilon;
-}
-
 export function insetSpan(span: AxisSpan, padding: number, epsilon: number): AxisSpan | undefined {
   return span[1] - span[0] >= 2 * padding - epsilon
     ? [span[0] + padding, span[1] - padding]
@@ -199,32 +195,6 @@ export function intersectPositiveSpans(
   const start = Math.max(left[0], right[0]);
   const end = Math.min(left[1], right[1]);
   return end - start > epsilon ? [start, end] : undefined;
-}
-
-export function intersectAllSpans(
-  spans: readonly AxisSpan[],
-  epsilon: number,
-): AxisSpan | undefined {
-  if (spans.length === 0) {
-    return undefined;
-  }
-  let result = spans[0];
-  for (let index = 1; index < spans.length; index += 1) {
-    const next = intersectSpans(result, spans[index], epsilon);
-    if (!next) {
-      return undefined;
-    }
-    result = next;
-  }
-  return result;
-}
-
-export function spansOverlapPositive(left: AxisSpan, right: AxisSpan, epsilon: number): boolean {
-  return Math.min(left[1], right[1]) - Math.max(left[0], right[0]) > epsilon;
-}
-
-export function spanOverlapLength(left: AxisSpan, right: AxisSpan): number {
-  return Math.max(0, Math.min(left[1], right[1]) - Math.max(left[0], right[0]));
 }
 
 export function spanContains(outer: AxisSpan, inner: AxisSpan, epsilon: number): boolean {
@@ -294,55 +264,6 @@ export function changeDelta(
   const translation = (axis === 'x' ? change?.deltaX : change?.deltaY) ?? 0;
   const growth = (axis === 'x' ? change?.deltaWidth : change?.deltaHeight) ?? 0;
   return edge === 'end' ? translation + growth : translation;
-}
-
-/**
- * Remove one cut from a span, yielding the 0-2 surviving pieces. This is the primitive:
- * callers with a single cut pay no sort and no exclusion array.
- */
-export function subtractSpan(source: AxisSpan, cut: AxisSpan, epsilon: number): AxisSpan[] {
-  const overlap = intersectPositiveSpans(source, cut, epsilon);
-  if (!overlap) {
-    return [source];
-  }
-  const result: AxisSpan[] = [];
-  if (overlap[0] > source[0]) {
-    result.push([source[0], overlap[0]]);
-  }
-  if (overlap[1] < source[1]) {
-    result.push([overlap[1], source[1]]);
-  }
-  return result;
-}
-
-/**
- * Every gap left in `bounds` once `exclusions` are removed. A single cursor sweep rather
- * than a fold over `subtractSpan`, which would re-allocate the surviving pieces per cut.
- */
-export function subtractSpans(
-  bounds: AxisSpan,
-  exclusions: readonly AxisSpan[],
-  epsilon: number,
-): AxisSpan[] {
-  const clipped = exclusions
-    .map((span): AxisSpan => [Math.max(bounds[0], span[0]), Math.min(bounds[1], span[1])])
-    .filter((span) => span[0] <= span[1] + epsilon)
-    .sort((left, right) => left[0] - right[0] || left[1] - right[1]);
-  const available: AxisSpan[] = [];
-  let cursor = bounds[0];
-  for (const exclusion of clipped) {
-    if (exclusion[0] > cursor + epsilon) {
-      available.push([cursor, exclusion[0]]);
-    }
-    cursor = Math.max(cursor, exclusion[1]);
-    if (cursor >= bounds[1] - epsilon) {
-      break;
-    }
-  }
-  if (cursor < bounds[1] - epsilon) {
-    available.push([cursor, bounds[1]]);
-  }
-  return available;
 }
 
 /** The overlap of two ranges, or undefined when they do not overlap. */

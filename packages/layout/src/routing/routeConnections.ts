@@ -24,16 +24,11 @@ import {
   storedEndpoint,
 } from './points.js';
 import type { EndpointSide, Point, RelativePortPosition, RoutedConnectionChange } from './types.js';
-import { isPointEndpoint } from './corridor/contract.js';
-import type { RouteEndpoint, RouteSearchRequest } from './corridor/contract.js';
-import { endpointTrackCoordinate, outwardSign, terminalFacePlane } from './corridor/geometry.js';
-import { MIN_TRACK_SEPARATION_PX } from './corridor/spacing.js';
-import type { RealizedLabelPlacement } from './corridor/labelPlacement.js';
-import {
-  executeCorridorRouting,
-  type CorridorRoutingRequest,
-  type RepairPolicy,
-} from './executeCorridorRouting.js';
+import { isPointEndpoint, MIN_TRACK_SEPARATION_PX } from './contract.js';
+import type { RouteEndpoint, RouteSearchRequest } from './contract.js';
+import { endpointTrackCoordinate, outwardSign, terminalFacePlane } from './geometry.js';
+import { executeOrthogonalRouting } from './orthogonal/execute.js';
+import type { OrthogonalLabelPlacement, OrthogonalRoutingRequest } from './orthogonal/types.js';
 import { finalizeShiftRoute, getShiftedConnection } from './shiftRouting.js';
 import {
   bindingOf,
@@ -44,6 +39,9 @@ import {
   keepManualLabel,
 } from './directLine.js';
 import { hasMeasuredLabel } from './textPlacements.js';
+
+/** Production repair after realization: off, or on within a cooperative wall-clock budget. */
+export type RepairPolicy = false | { readonly timeBudgetMs: number };
 
 /**
  * Repair for committed edits and renders. Gesture ticks and drops, previews, and
@@ -162,7 +160,7 @@ export function routeConnections({
     pending.set(connection.id, { connection, endpointPins: pins });
   }
 
-  const fallbacks = routeCorridorConnections(routingLayout, pending, repair, groupedPinnedPorts);
+  const fallbacks = routeOrthogonalConnections(routingLayout, pending, repair, groupedPinnedPorts);
   for (const [connectionId, previous] of manualLabels) {
     const routed = routingLayout.getConnectionById(connectionId);
     const kept = routed && !samePath(previous, routed) && keepManualLabel(previous, routed);
@@ -268,7 +266,7 @@ function labelObstacle({
  * solved geometry or a complete fallback change. Unselected incumbents participate
  * at their stored geometry; an unadoptable incumbent is simply left untouched.
  */
-function routeCorridorConnections(
+function routeOrthogonalConnections(
   layoutManager: LayoutManager,
   pending: ReadonlyMap<string, ConnectionRoutingRequest>,
   repair: RepairPolicy,
@@ -294,27 +292,38 @@ function routeCorridorConnections(
   // Failed model commits must not be silently retried or reported as a
   // successfully routed connection.
   try {
-    const execution = executeCorridorRouting(
-      layoutManager,
-      requests.filter((request): request is CorridorRoutingRequest => request !== undefined),
-      { repair },
+    const validRequests = requests.filter(
+      (request): request is OrthogonalRoutingRequest => request !== undefined,
     );
-    if (execution.status === 'completed') {
-      const labelByRoute = new Map(
-        execution.labels?.placements.map((placement) => [placement.routeIndex, placement]) ?? [],
-      );
-      execution.activeRequestIndexes.forEach((requestIndex, localIndex) => {
+    if (validRequests.some((request) => request.adoptedPoints === undefined)) {
+      const execution = executeOrthogonalRouting(layoutManager, validRequests, {
+        mode: repair === false ? 'fast' : 'commit',
+        repairTimeBudgetMs: repair === false ? 0 : repair.timeBudgetMs,
+        fastNegotiationPasses: 2,
+        fastLabelBreathing: true,
+      });
+      const failedIndexes = new Set(execution.failedRequestIndexes);
+      const labelByRoute = new Map<number, OrthogonalLabelPlacement>();
+      for (const placement of execution.labels) {
+        labelByRoute.set(placement.routeIndex, placement);
+      }
+      validRequests.forEach((request, localIndex) => {
+        const requestIndex = request.requestIndex;
+        if (failedIndexes.has(requestIndex)) {
+          return;
+        }
         const input = batch[requestIndex];
         if (!pending.has(input.connection.id)) {
           return;
         }
-        const points =
-          execution.labels?.routePoints[localIndex] ??
-          execution.realization.routes[localIndex].points();
+        const points = execution.routes[localIndex];
+        if (!points || points.length < 2) {
+          return;
+        }
         const change = connectionChange(
           points,
           labelByRoute.get(localIndex),
-          requests[requestIndex]!,
+          request,
           entities,
           input,
         );
@@ -327,7 +336,7 @@ function routeCorridorConnections(
     // Unexpected solver failures still get the same ordinary fallback geometry.
     // Fallback construction and committing deliberately sit outside this catch.
     if (process.env.NODE_ENV !== 'production') {
-      console.error('Corridor routing failed; falling back for', [...pending.keys()], error);
+      console.error('Routing failed; falling back for', [...pending.keys()], error);
     }
   }
 
@@ -483,7 +492,7 @@ function buildRouteRequests(
   batch: readonly ConnectionRoutingRequest[],
   pending: ReadonlyMap<string, ConnectionRoutingRequest>,
   groupedPinnedPorts: boolean,
-): (CorridorRoutingRequest | undefined)[] {
+): (OrthogonalRoutingRequest | undefined)[] {
   const portGroups = groupedPinnedPorts ? new Map<string, number>() : undefined;
   const groupEndpoint = (endpoint: RouteEndpoint): RouteEndpoint => {
     if (!portGroups || isPointEndpoint(endpoint) || endpoint.authoredTrack === undefined) {
@@ -581,7 +590,7 @@ function spreadCoincidentSelfLoop(
 
 function connectionChange(
   points: readonly XYPoint[],
-  label: RealizedLabelPlacement | undefined,
+  label: OrthogonalLabelPlacement | undefined,
   request: RouteSearchRequest,
   entities: readonly LayoutEntity[],
   { connection, endpointPins }: ConnectionRoutingRequest,

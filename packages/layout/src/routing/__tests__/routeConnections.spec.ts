@@ -2,10 +2,9 @@ import { vi } from 'vitest';
 import { LayoutManager } from '../../LayoutManager.js';
 import { makeEntity } from '../../testUtils.js';
 import type { LayoutChange, LayoutConnection, LayoutEntity } from '../../types.js';
-import { COMMIT_REPAIR, routeConnections } from '../routeConnections.js';
-import * as execution from '../executeCorridorRouting.js';
-import type { RepairPolicy } from '../executeCorridorRouting.js';
-import * as productionRepair from '../corridor/productionRepair.js';
+import { COMMIT_REPAIR, routeConnections, type RepairPolicy } from '../routeConnections.js';
+import * as execution from '../orthogonal/execute.js';
+import * as repairModule from '../orthogonal/repair.js';
 import { absoluteConnectionPoints } from '../points.js';
 import { checkIfOverlapsEntity } from '../shiftRouting.js';
 import type { Point } from '../types.js';
@@ -190,7 +189,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('repair policy', () => {
   function routeWith(repair: RepairPolicy) {
-    const repairRoutes = vi.spyOn(productionRepair, 'repairProductionRoutes');
+    const repairRoutes = vi.spyOn(repairModule, 'runUnifiedRepair');
     const layoutManager = new LayoutManager({
       entities: [makeEntity('a', { x: 0, y: 0 }), makeEntity('b', { x: 400, y: 200 })],
       connections: [],
@@ -212,7 +211,7 @@ describe('repair policy', () => {
   it('hands the policy budget to production repair unchanged', () => {
     const repairRoutes = routeWith({ timeBudgetMs: 37 });
     expect(repairRoutes).toHaveBeenCalledTimes(1);
-    expect(repairRoutes.mock.calls[0][4]).toMatchObject({ timeBudgetMs: 37 });
+    expect(repairRoutes.mock.calls[0][7]).toMatchObject({ timeBudgetMs: 37 });
   });
 });
 
@@ -427,7 +426,7 @@ describe('preserved route geometry', () => {
       });
       layoutManager.applyStagedChanges();
       if (fallback) {
-        vi.spyOn(execution, 'executeCorridorRouting').mockImplementation(() => {
+        vi.spyOn(execution, 'executeOrthogonalRouting').mockImplementation(() => {
           throw new Error('routing failure');
         });
         vi.spyOn(console, 'error').mockImplementation(() => undefined);

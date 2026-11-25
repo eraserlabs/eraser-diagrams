@@ -6,10 +6,10 @@ import {
   type LayoutEntity,
   type NewConnection,
 } from '../../types.js';
-import * as corridorRouting from '../executeCorridorRouting.js';
-import * as realization from '../corridor/realize.js';
+import * as orthogonalRouting from '../orthogonal/execute.js';
+import { channelSkeletonSearcher } from '../orthogonal/channelSkeleton.js';
+import * as realization from '../orthogonal/realize.js';
 import { COMMIT_REPAIR, routeConnections } from '../routeConnections.js';
-import { CorridorRouteError, Route } from '../corridor/route.js';
 import type { Point } from '../types.js';
 import { absoluteConnectionPoints } from '../points.js';
 import { expectOrthogonal } from '../routingTestUtils.js';
@@ -254,7 +254,7 @@ describe('routeConnections batch routing', () => {
             : { from: 'b', to: 'a', authoredFromFace: 'up' as const }),
       };
       if (change === 'fallback') {
-        vi.spyOn(corridorRouting, 'executeCorridorRouting').mockImplementation(() => {
+        vi.spyOn(orthogonalRouting, 'executeOrthogonalRouting').mockImplementation(() => {
           throw new Error('routing failure');
         });
       }
@@ -573,8 +573,8 @@ describe('routeConnections batch routing', () => {
   });
 
   it('repositions an existing label with its fallback route', () => {
-    vi.spyOn(corridorRouting, 'executeCorridorRouting').mockImplementation(() => {
-      throw new Error('corridor failure');
+    vi.spyOn(orthogonalRouting, 'executeOrthogonalRouting').mockImplementation(() => {
+      throw new Error('routing failure');
     });
     const connection: LayoutConnection = {
       id: 'ab',
@@ -616,16 +616,22 @@ describe('routeConnections batch routing', () => {
       const connection = labeledConnection('failed');
       const connectionsToRoute = [connection];
       if (failureMode === 'partial') {
-        vi.spyOn(realization, 'realizeRoutes').mockImplementationOnce(() => {
-          throw new CorridorRouteError([0], 'test infeasible component');
+        const searchBatch = channelSkeletonSearcher.searchBatch.bind(channelSkeletonSearcher);
+        vi.spyOn(channelSkeletonSearcher, 'searchBatch').mockImplementationOnce((...args) => {
+          const result = searchBatch(...args);
+          return {
+            ...result,
+            topologies: result.topologies.map((topo, idx) => (idx === 0 ? undefined : topo)),
+            failures: [...result.failures, { requestIndex: 0, reason: 'forced test failure' }],
+          };
         });
         connectionsToRoute.push(labeledConnection('survivor'));
       } else if (failureMode === 'unsupported') {
         connection.from = 'missing-a';
         connection.to = 'missing-b';
       } else {
-        vi.spyOn(corridorRouting, 'executeCorridorRouting').mockImplementation(() => {
-          throw new Error('corridor failure');
+        vi.spyOn(orthogonalRouting, 'executeOrthogonalRouting').mockImplementation(() => {
+          throw new Error('routing failure');
         });
       }
 
@@ -644,13 +650,23 @@ describe('routeConnections batch routing', () => {
     },
   );
 
-  it('recovers peers after an adoption failure and an attributed spacing failure', () => {
-    const strictExecution = realization.realizeRoutes;
-    vi.spyOn(realization, 'realizeRoutes')
-      .mockImplementationOnce(() => {
-        throw new CorridorRouteError([1], 'test infeasible component');
-      })
-      .mockImplementation(strictExecution);
+  it('recovers peers after an unadoptable incumbent and a single-route search failure', () => {
+    const searchBatch = channelSkeletonSearcher.searchBatch.bind(channelSkeletonSearcher);
+    vi.spyOn(channelSkeletonSearcher, 'searchBatch').mockImplementationOnce((...args) => {
+      const result = searchBatch(...args);
+      const requests = args[2];
+      const failedLocalIdx = requests.findIndex((req) => req.adoptedPoints === undefined);
+      return {
+        ...result,
+        topologies: result.topologies.map((topo, idx) =>
+          idx === failedLocalIdx ? undefined : topo,
+        ),
+        failures: [
+          ...result.failures,
+          { requestIndex: requests[failedLocalIdx].requestIndex, reason: 'forced test failure' },
+        ],
+      };
+    });
     const untouched = {
       ...incumbent(),
       id: 'untouched',
@@ -694,10 +710,11 @@ describe('routeConnections batch routing', () => {
     expect(layoutManager.getConnectionById('diagonal')).toEqual(unadoptable);
   });
 
-  it('fails closed when spacing attribution mixes valid and invalid route indexes', () => {
-    vi.spyOn(realization, 'realizeRoutes').mockImplementationOnce(() => {
-      throw new CorridorRouteError([0, 999], 'invalid attribution');
+  it('fails closed for the batch when realization throws unexpectedly', () => {
+    vi.spyOn(realization, 'realizeTopologies').mockImplementationOnce(() => {
+      throw new Error('unexpected realization failure');
     });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     const { fallbacks } = routeConnections({
       layoutManager: manager(),
@@ -707,28 +724,6 @@ describe('routeConnections batch routing', () => {
     });
 
     expect(fallbacks).toEqual(new Set(['first', 'second']));
-  });
-
-  it('attributes a route-local track invariant failure to its route and keeps peers', () => {
-    const setNominalTracks = Route.prototype.setNominalTracks;
-    vi.spyOn(Route.prototype, 'setNominalTracks').mockImplementation(function (
-      this: Route,
-      ...args: Parameters<Route['setNominalTracks']>
-    ) {
-      if (this.requestIndex === 1) {
-        throw new Error(`route ${this.requestIndex}: forced track invariant`);
-      }
-      setNominalTracks.apply(this, args);
-    });
-
-    const { fallbacks } = routeConnections({
-      layoutManager: manager(),
-      connectionsToRoute: [labeledConnection('survivor'), labeledConnection('failed')],
-      allowShift: false,
-      repair: false,
-    });
-
-    expect(fallbacks).toEqual(new Set(['failed']));
   });
 
   it('keeps an adopted incumbent pinned when its track anchors a congested turn', () => {
@@ -771,7 +766,7 @@ describe('routeConnections batch routing', () => {
       primaryDirection: 'right',
     });
     layoutManager.updateEntity('a', { deltaX: 13, deltaY: 7 });
-    const execute = vi.spyOn(corridorRouting, 'executeCorridorRouting');
+    const execute = vi.spyOn(orthogonalRouting, 'executeOrthogonalRouting');
 
     // The shifted 'ac' is adopted with pinned tracks; the moved 'ab' must space around it.
     const { fallbacks } = routeConnections({
@@ -783,10 +778,9 @@ describe('routeConnections batch routing', () => {
     expect(fallbacks).toEqual(new Set());
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.results[0].value).toMatchObject({
-      status: 'completed',
-      activeRequestIndexes: [0, 1],
       failedRequestIndexes: [],
     });
+    expect(execute.mock.results[0].value.routes.length).toBe(2);
   });
 
   it('stops solving once only adopted incumbents remain', () => {
@@ -814,8 +808,8 @@ describe('routeConnections batch routing', () => {
       ],
       primaryDirection: 'right',
     });
-    const execute = vi.spyOn(corridorRouting, 'executeCorridorRouting');
-    const realize = vi.spyOn(realization, 'realizeRoutes');
+    const execute = vi.spyOn(orthogonalRouting, 'executeOrthogonalRouting');
+    const realize = vi.spyOn(realization, 'realizeTopologies');
 
     // The pin sits inside b behind the blocker, so the only selected route fails search.
     const { fallbacks } = routeConnections({
@@ -832,7 +826,6 @@ describe('routeConnections batch routing', () => {
 
     expect(fallbacks).toEqual(new Set(['blocked']));
     expect(execute.mock.results[0].value).toMatchObject({
-      status: 'fallback',
       failedRequestIndexes: [1],
     });
     expect(realize).not.toHaveBeenCalled();

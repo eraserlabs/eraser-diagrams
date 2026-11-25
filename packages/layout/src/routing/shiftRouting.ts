@@ -2,7 +2,7 @@ import type { LayoutManager } from '../LayoutManager.js';
 import { getPortDirection } from '../directionUtils.js';
 import { addToSet } from '../setUtils.js';
 import type { Direction, LayoutConnection, LayoutEntity, NewConnection } from '../types.js';
-import { buildExternalTextEntities } from './corridor/externalTextGeometry.js';
+import { buildExternalTextEntities } from './externalTextGeometry.js';
 import type { EndpointPins } from './routeConnections.js';
 import {
   absoluteConnectionPoints,
