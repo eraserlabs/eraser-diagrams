@@ -406,6 +406,54 @@ function solveAxisPass(
           }
           addStubClearanceDesire(scene, topo, plan.runs, r, b, desires);
         }
+      } else {
+        // Terminal run passing past unrelated side obstacles (e.g. a long vertical run into a wide
+        // spanning banner passing between 2nd-tier boxes, or a straight wide-container-to-wide-container
+        // link passing beside an intermediate leaf box): keep it safely cleared off side walls
+        // and centered in narrow/medium bounded obstacle channels!
+        const topo = topologies[rep.routeIndex];
+        let wideEndCount = 0;
+        let totalEndCount = 0;
+        if (topo) {
+          for (const ep of [
+            rep.isFromTerminal ? topo.from : undefined,
+            rep.isToTerminal ? topo.to : undefined,
+          ]) {
+            if (ep) {
+              totalEndCount += 1;
+              if (!isPointEndpoint(ep) && faceNormalAxis(ep.face) === axis) {
+                const sp = faceCrossSpan(scene.entities[ep.entityIndex], ep.face);
+                if (sp[1] - sp[0] >= 360) {
+                  wideEndCount += 1;
+                }
+              }
+            }
+          }
+        }
+        const isStraightRun = rep.isFromTerminal && rep.isToTerminal;
+        const allowWideWallClearance = isStraightRun
+          ? totalEndCount === 2 && wideEndCount === 2
+          : wideEndCount > 0;
+        if (allowWideWallClearance) {
+          const gapW = b.gapUpper - b.gapLower;
+          const gapMid = (b.gapLower + b.gapUpper) * 0.5;
+          if (b.lowIsWall && b.highIsWall && gapW <= 160) {
+            desires.push({ target: clamp(gapMid, b.lower, b.upper), weight: 3.0 });
+          } else {
+            if (b.lowIsWall) {
+              const ideal = Math.min(b.upper, b.gapLower + IDEAL_WALL_CLEARANCE_PX + 4);
+              if (!isStraightRun || rep.track < ideal + 12) {
+                desires.push({ target: clamp(ideal, b.lower, b.upper), weight: 2.6 });
+              }
+            }
+            if (b.highIsWall) {
+              const ideal = Math.max(b.lower, b.gapUpper - IDEAL_WALL_CLEARANCE_PX - 4);
+              if (!isStraightRun || rep.track > ideal - 12) {
+                desires.push({ target: clamp(ideal, b.lower, b.upper), weight: 2.6 });
+              }
+            }
+          }
+        }
       }
 
       // Label-breathing wall clearance desire (Pass 2): only for interior runs with spare room
@@ -513,6 +561,7 @@ function solveAxisPass(
     localOfVar,
     variables,
     separations,
+    alignments,
     mirrors,
     equalGaps,
   );
@@ -674,8 +723,21 @@ function computeVariableBounds(
     );
     if (clear) {
       const avail = clear.upper - clear.lower;
-      const wallPad =
-        avail >= MIN_WALL_INSET_PX * 2 + 2 ? MIN_WALL_INSET_PX : Math.max(1, avail * 0.25);
+      let minWallInset = MIN_WALL_INSET_PX;
+      if (
+        r.isFromTerminal &&
+        r.isToTerminal &&
+        avail >= 64 &&
+        !isPointEndpoint(topo.from) &&
+        !isPointEndpoint(topo.to)
+      ) {
+        const fSp = faceCrossSpan(scene.entities[topo.from.entityIndex], topo.from.face);
+        const tSp = faceCrossSpan(scene.entities[topo.to.entityIndex], topo.to.face);
+        if (fSp[1] - fSp[0] >= 360 && tSp[1] - tSp[0] >= 360) {
+          minWallInset = Math.min(20, avail * 0.2);
+        }
+      }
+      const wallPad = avail >= minWallInset * 2 + 2 ? minWallInset : Math.max(1, avail * 0.25);
       const safeLo = clear.lowIsWall ? Math.min(r.track, clear.lower + wallPad) : clear.lower;
       const safeHi = clear.highIsWall ? Math.max(r.track, clear.upper - wallPad) : clear.upper;
       lower = Math.max(lower, safeLo);
@@ -904,6 +966,7 @@ function addFaceSymmetrySprings(
   localOfVar: ReadonlyMap<number, number>,
   variables: QpVariable[],
   separations: QpSeparation[],
+  alignments: QpAlignmentSpring[],
   mirrors: QpMirrorSpring[],
   equalGaps: QpEqualGapSpring[],
 ): void {
@@ -914,6 +977,7 @@ function addFaceSymmetrySprings(
     readonly clusterRank: number;
     readonly isStraight: boolean;
     readonly pinned: boolean;
+    readonly partnerFaceLen: number;
   }
 
   const byFace = new Map<
@@ -936,7 +1000,7 @@ function addFaceSymmetrySprings(
     }
     const isStraight = run.isFromTerminal && run.isToTerminal;
 
-    const addEnd = (ep: RouteTopology['from']): void => {
+    const addEnd = (ep: RouteTopology['from'], opp: RouteTopology['from']): void => {
       if (isPointEndpoint(ep) || faceNormalAxis(ep.face) !== axis) {
         return;
       }
@@ -946,6 +1010,11 @@ function addFaceSymmetrySprings(
         entry = { entityIndex: ep.entityIndex, face: ep.face, items: new Map() };
         byFace.set(key, entry);
       }
+      let partnerFaceLen = Infinity;
+      if (!isPointEndpoint(opp)) {
+        const oppSpan = faceCrossSpan(scene.entities[opp.entityIndex], opp.face);
+        partnerFaceLen = oppSpan[1] - oppSpan[0];
+      }
       if (!entry.items.has(localVar)) {
         entry.items.set(localVar, {
           localVar,
@@ -954,26 +1023,32 @@ function addFaceSymmetrySprings(
           clusterRank: run.clusterRank,
           isStraight,
           pinned: variables[localVar].pinned === true,
+          partnerFaceLen,
         });
       }
     };
 
     if (run.isFromTerminal) {
-      addEnd(topo.from);
+      addEnd(topo.from, topo.to);
     }
     if (run.isToTerminal) {
-      addEnd(topo.to);
+      addEnd(topo.to, topo.from);
     }
   }
+
+  // Pass-through spine alignment (Gestalt good continuation): when a non-container leaf entity
+  // has a single unpinned port on opposing faces (`up` + `down`, or `left` + `right`), align them
+  // onto the same axis so incoming and outgoing spines stay collinear through the shape.
+  const singlePortByEntityFace = new Map<string, FacePortItem>();
 
   for (const { entityIndex, face, items } of byFace.values()) {
     const entity = scene.entities[entityIndex];
     const span = faceCrossSpan(entity, face);
     const faceLen = span[1] - span[0];
     const halfFace = Math.max(12, faceLen * 0.5);
-    // Normalize face spring stiffness by 1 / halfFace^1.6 so a wide container (e.g. 1200px)
-    // yields cleanly to keep narrow child boxes (e.g. 160px) dead-center!
-    const faceScale = clamp((55 / Math.max(25, halfFace)) ** 1.6, 0.08, 4.0);
+    // Normalize face spring stiffness by Weber-scaled 1 / halfFace^1.8 so a very wide banner
+    // or container (e.g. 1240px) yields cleanly to keep smaller child shapes (e.g. 120-160px) centered.
+    const faceScale = clamp((55 / Math.max(25, halfFace)) ** 1.8, 0.015, 4.0);
     const center = midpoint(span);
     const inset = Math.min(PORT_EDGE_INSET_PX, faceLen * 0.25);
     const usable = Math.max(0, faceLen - inset * 2);
@@ -995,23 +1070,42 @@ function addFaceSymmetrySprings(
       const item = ordered[0];
       if (!item.pinned) {
         const isLargeContainer = entity.isContainer === true && faceLen >= LARGE_CONTAINER_FACE_PX;
-        const baseW = item.isStraight && isLargeContainer ? 2.0 : item.isStraight ? 10.0 : 16.0;
+        const singleYieldsToNarrowChild =
+          faceLen >= 360 && item.isStraight && item.partnerFaceLen <= faceLen * 0.45;
+        // Keep single-port faces on large containers cleanly centered (floor 0.08) unless the
+        // single port is a straight drop into a much narrower child box.
+        const singleScale = singleYieldsToNarrowChild ? faceScale : Math.max(0.08, faceScale);
+        const baseW = item.isStraight && isLargeContainer ? 2.0 : item.isStraight ? 12.0 : 16.0;
         (variables[item.localVar].desires as { target: number; weight: number }[]).push({
           target: center,
-          weight: baseW * faceScale,
+          weight: baseW * singleScale,
         });
+        if (entity.isContainer !== true) {
+          singlePortByEntityFace.set(`${entityIndex}:${face}`, item);
+        }
       }
       continue;
     }
 
-    // Multi-port face: equal slots centered around face midpoint + mirror springs + equal-gap springs!
+    // Multi-port face: cap slot pitch on very wide faces so e.g. a 2-port 1240px container
+    // keeps its ports neatly clustered near center instead of flinging them 600px apart.
+    const isWideFace = faceLen >= 360;
+    const isLargeContainer = entity.isContainer === true && faceLen >= LARGE_CONTAINER_FACE_PX;
     const idealGap = Math.min(IDEAL_PORT_GAP_PX, usable / Math.max(1, k - 1));
-    const slotSpacing = Math.min(faceLen / k, Math.max(idealGap, usable / k));
+    const maxSlotPitch = isLargeContainer ? 48 : isWideFace ? 110 : faceLen;
+    const slotSpacing = Math.min(maxSlotPitch, faceLen / k, Math.max(idealGap, usable / k));
     const minPortGap = Math.min(MIN_RUN_GAP_PX, usable / Math.max(1, k - 1));
+
+    // Straight drops from a very wide banner/container into much narrower child boxes (or wide
+    // spanning banners >= 400px with 4+ column-aligned ports) should stay centered in their own
+    // child boxes / corridors rather than being dragged sideways by a uniform banner slot grid.
+    const isSpanningBanner = faceLen >= 400 && k >= 4;
+    const yieldsToChild = (item: FacePortItem): boolean =>
+      isSpanningBanner || (isWideFace && item.isStraight && item.partnerFaceLen <= faceLen * 0.45);
 
     for (let i = 0; i < k; i += 1) {
       const item = ordered[i];
-      if (!item.pinned) {
+      if (!item.pinned && !yieldsToChild(item)) {
         const slotTarget = center + (i - (k - 1) / 2) * slotSpacing;
         (variables[item.localVar].desires as { target: number; weight: number }[]).push({
           target: slotTarget,
@@ -1032,14 +1126,14 @@ function addFaceSymmetrySprings(
     for (let i = 0; i < Math.floor(k / 2); i += 1) {
       const lo = ordered[i];
       const hi = ordered[k - 1 - i];
-      if (!lo.pinned || !hi.pinned) {
+      if ((!lo.pinned || !hi.pinned) && !yieldsToChild(lo) && !yieldsToChild(hi)) {
         mirrors.push({ a: lo.localVar, b: hi.localVar, center, weight: 12.0 * faceScale });
       }
     }
     // Center element of odd-count fan strongly pins toward face center.
     if (k % 2 === 1) {
       const midItem = ordered[Math.floor(k / 2)];
-      if (!midItem.pinned) {
+      if (!midItem.pinned && !yieldsToChild(midItem)) {
         (variables[midItem.localVar].desires as { target: number; weight: number }[]).push({
           target: center,
           weight: 10.0 * faceScale,
@@ -1049,12 +1143,29 @@ function addFaceSymmetrySprings(
 
     // Equal-gap triple springs: ((p_{i+1} - p_i) - (p_i - p_{i-1}))^2
     for (let i = 1; i + 1 < k; i += 1) {
+      if (
+        yieldsToChild(ordered[i - 1]) ||
+        yieldsToChild(ordered[i]) ||
+        yieldsToChild(ordered[i + 1])
+      ) {
+        continue;
+      }
       equalGaps.push({
         a: ordered[i - 1].localVar,
         b: ordered[i].localVar,
         c: ordered[i + 1].localVar,
         weight: 8.0 * faceScale,
       });
+    }
+  }
+
+  // Pair opposing single-port faces on each non-container leaf entity into a collinear spine.
+  const [faceA, faceB]: [Direction, Direction] = axis === 'x' ? ['left', 'right'] : ['up', 'down'];
+  for (let ei = 0; ei < scene.entities.length; ei += 1) {
+    const a = singlePortByEntityFace.get(`${ei}:${faceA}`);
+    const b = singlePortByEntityFace.get(`${ei}:${faceB}`);
+    if (a && b && a.localVar !== b.localVar) {
+      alignments.push({ a: a.localVar, b: b.localVar, weight: 10.0 });
     }
   }
 }

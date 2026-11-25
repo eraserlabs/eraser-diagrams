@@ -285,13 +285,62 @@ export function evaluateUnifiedQuality(
       // Worst-route peak clearance term (matches consolidated-v1's max-worst clearance axis!).
       scalar += 160 * Math.min(2, routeClearLoss);
     }
-    // Penalize excessive detours relative to Manhattan endpoint distance so repair never wraps wildly.
+    // Penalize excessive detours (both ratio and absolute excess) so repair never wraps wildly
+    // around an entire container or row just to avoid a couple crossings.
     if (directDist > 16 && !isDisplaced) {
       const ratio = routeLen / directDist;
       if (ratio > 1.25) {
         const dc = (ratio - 1.25) * 260;
         scalar += dc;
         routeDefectScore[r] += dc;
+      }
+      const absExcess = routeLen - directDist;
+      if (absExcess > 220) {
+        const ec = (absExcess - 220) * 1.1;
+        scalar += ec;
+        routeDefectScore[r] += ec;
+      }
+    }
+
+    // Penalize redundant container border crossings (topologically excess beyond the minimum:
+    // exiting/re-entering an enclosing container >= 2 times, crossing an endpoint's own parent
+    // container >= 2 times, or entering an unrelated sibling container more than once >= 3 times).
+    if (!isDisplaced && scene.containers.length > 0 && pts.length >= 4) {
+      const crossCount = new Map<number, number>();
+      for (let i = 0; i + 1 < pts.length; i += 1) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const isH = Math.abs(a.y - b.y) <= ORTHOGONAL_EPSILON;
+        const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+        const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+        const tr = isH ? a.y : a.x;
+        for (let ci = 0; ci < scene.containers.length; ci += 1) {
+          const cid = scene.containers[ci];
+          const c = scene.entities[cid];
+          const cLo = isH ? c.x : c.y;
+          const cHi = isH ? c.x + c.width : c.y + c.height;
+          const crossLo = isH ? c.y : c.x;
+          const crossHi = isH ? c.y + c.height : c.x + c.width;
+          if (tr <= crossLo + ORTHOGONAL_EPSILON || tr >= crossHi - ORTHOGONAL_EPSILON) {
+            continue;
+          }
+          if (lo < cLo - ORTHOGONAL_EPSILON && hi > cLo + ORTHOGONAL_EPSILON) {
+            crossCount.set(cid, (crossCount.get(cid) ?? 0) + 1);
+          }
+          if (lo < cHi - ORTHOGONAL_EPSILON && hi > cHi + ORTHOGONAL_EPSILON) {
+            crossCount.set(cid, (crossCount.get(cid) ?? 0) + 1);
+          }
+        }
+      }
+      for (const [cid, count] of crossCount) {
+        const fromIn = fromEnt >= 0 && (fromEnt === cid || scene.isAncestor(cid, fromEnt));
+        const toIn = toEnt >= 0 && (toEnt === cid || scene.isAncestor(cid, toEnt));
+        const allowed = !fromIn && !toIn ? 2 : 1;
+        if (count > allowed) {
+          const rc = (count - allowed) * 240;
+          scalar += rc;
+          routeDefectScore[r] += rc;
+        }
       }
     }
 
@@ -566,8 +615,10 @@ export function evaluateUnifiedQuality(
     }
   }
   for (const { entityIndex, face, coords, routes: faceRoutes } of portsByFace.values()) {
-    const span = faceCrossSpan(scene.entities[entityIndex], face);
-    const half = Math.max(1, (span[1] - span[0]) * 0.5);
+    const ent = scene.entities[entityIndex];
+    const span = faceCrossSpan(ent, face);
+    const faceLen = span[1] - span[0];
+    const half = Math.max(1, faceLen * 0.5);
     const center = midpoint(span);
     coords.sort((a, b) => a - b);
     const mid = (coords[0] + coords[coords.length - 1]) * 0.5;
@@ -576,11 +627,42 @@ export function evaluateUnifiedQuality(
     for (let i = 0; i < Math.floor(coords.length / 2); i += 1) {
       mirrorErr += Math.abs((coords[i] + coords[coords.length - 1 - i]) * 0.5 - center) / half;
     }
-    const c = 340 * (midDev * midDev + mirrorErr * 0.5);
+    // Weber scaling: spacing/mirror asymmetry on very wide banners (e.g. 1240px) is much less
+    // salient than off-center ports on compact 120-200px boxes.
+    const wideScale = Math.max(0.12, Math.min(1.0, 200 / Math.max(200, faceLen)));
+    const c = 340 * wideScale * (midDev * midDev + mirrorErr * 0.5);
     if (c > 1) {
       scalar += c;
       for (const r of faceRoutes) {
         routeDefectScore[r] += c / faceRoutes.length;
+      }
+    }
+  }
+
+  // Pass-through spine shear penalty on non-container leaf shapes (1 port on opposite faces).
+  for (let ei = 0; ei < scene.entities.length; ei += 1) {
+    const ent = scene.entities[ei];
+    if (ent.isContainer === true) {
+      continue;
+    }
+    for (const [fA, fB] of [
+      ['up', 'down'],
+      ['left', 'right'],
+    ] as const) {
+      const a = portsByFace.get(`${ei}:${fA}`);
+      const b = portsByFace.get(`${ei}:${fB}`);
+      if (!a || !b || a.coords.length !== 1 || b.coords.length !== 1) {
+        continue;
+      }
+      const span = faceCrossSpan(ent, fA);
+      const half = Math.max(12, (span[1] - span[0]) * 0.5);
+      const shear = Math.abs(a.coords[0] - b.coords[0]);
+      if (shear > 4) {
+        const ratio = shear / half;
+        const sc = 220 * ratio * ratio;
+        scalar += sc;
+        routeDefectScore[a.routes[0]] += sc * 0.5;
+        routeDefectScore[b.routes[0]] += sc * 0.5;
       }
     }
   }

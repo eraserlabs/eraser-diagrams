@@ -1110,8 +1110,37 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
     // Inject terminal attachment coordinates onto their matching rails.
     const faceAttachMap = new Map<string, FaceAttachNode[]>();
     const faceAttachDedup = new Set<string>();
+    const wideActiveFaces = new Map<
+      string,
+      {
+        readonly key: string;
+        readonly entityIndex: number;
+        readonly face: Direction;
+        readonly inward: boolean;
+        readonly plane: number;
+        readonly outDir: 0 | 1 | 2 | 3;
+      }
+    >();
     for (let pi = 0; pi < pendingFaces.length; pi += 1) {
       const pf = pendingFaces[pi];
+      if (!pf.pinned && !wideActiveFaces.has(pf.key)) {
+        const ent = scene.entities[pf.entityIndex];
+        if (ent) {
+          const span = faceCrossSpan(ent, pf.face);
+          const fLen = span[1] - span[0];
+          const deg = faceDegree.get(`${pf.entityIndex}:${pf.face}`) ?? 1;
+          if (fLen >= 400 && deg >= 3) {
+            wideActiveFaces.set(pf.key, {
+              key: pf.key,
+              entityIndex: pf.entityIndex,
+              face: pf.face,
+              inward: pf.inward,
+              plane: pf.plane,
+              outDir: pf.outDir,
+            });
+          }
+        }
+      }
       const isX = faceNormalAxis(pf.face) === 'x';
       const rails = isX ? hRails : vRails;
       const splits = isX ? hSplits : vSplits;
@@ -1155,6 +1184,64 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
           } else {
             faceAttachMap.set(pf.key, [node]);
           }
+        }
+      }
+    }
+
+    // On wide multi-port banners and wide containers, allow existing perpendicular MER channels
+    // that reach the face directly to attach without adding an unnecessary Z-jog before the face.
+    for (const wf of wideActiveFaces.values()) {
+      const ent = scene.entities[wf.entityIndex];
+      const fSpan = faceCrossSpan(ent, wf.face);
+      const fCenter = midpoint(fSpan);
+      const fHalf = Math.max(1, (fSpan[1] - fSpan[0]) * 0.5);
+      const pad = Math.min(24, fHalf * 0.15);
+      const safeLo = fSpan[0] + pad;
+      const safeHi = fSpan[1] - pad;
+      const isX = faceNormalAxis(wf.face) === 'x';
+      const sign = wf.inward ? -outwardSign(wf.face) : outwardSign(wf.face);
+      const rails = isX ? hRails : vRails;
+      const splits = isX ? hSplits : vSplits;
+      const startIdx = lowerBoundRail(rails, safeLo);
+      for (let i = startIdx; i < rails.length; i += 1) {
+        const r = rails[i];
+        if (r.track > safeHi) {
+          break;
+        }
+        // Require the rail to reach `wf.plane` and extend outward into free space in `sign`.
+        const reachesOut =
+          sign > 0
+            ? wf.plane >= r.t0 - ORTHOGONAL_EPSILON && r.t1 > wf.plane + 6
+            : wf.plane <= r.t1 + ORTHOGONAL_EPSILON && r.t0 < wf.plane - 6;
+        if (!reachesOut) {
+          continue;
+        }
+        const vid = getOrCreateVertex(isX ? wf.plane : r.track, isX ? r.track : wf.plane);
+        const dk = `${wf.key}:${vid}`;
+        if (faceAttachDedup.has(dk)) {
+          continue;
+        }
+        splits[i].push(wf.plane);
+        vertIsTerminalFace[vid] = 1;
+        vertTerminalEntity[vid] = wf.entityIndex;
+        faceAttachDedup.add(dk);
+        const dev = Math.abs(r.track - fCenter) / fHalf;
+        const interval: AxisSpan = [
+          Math.max(fSpan[0], r.clearLow),
+          Math.min(fSpan[1], r.clearHigh),
+        ];
+        const node: FaceAttachNode = {
+          vertexId: vid,
+          outDir: wf.outDir,
+          track: r.track,
+          interval: interval[1] > interval[0] + ORTHOGONAL_EPSILON ? interval : fSpan,
+          centerPenalty: dev * dev * 14,
+        };
+        const list = faceAttachMap.get(wf.key);
+        if (list) {
+          list.push(node);
+        } else {
+          faceAttachMap.set(wf.key, [node]);
         }
       }
     }
@@ -2486,14 +2573,22 @@ function searchSingleRouteOnSkeleton(
       }
     }
 
-    // Never walk THROUGH another entity's terminal face vertex as an intermediate point.
+    // Never walk THROUGH another solid leaf entity's terminal face vertex as an intermediate point.
+    // On a transparent container's face vertex, allow straight pass-through (`nextDir === curDir`)
+    // so routes crossing a container border aren't blocked by an unrelated container port, while
+    // still forbidding turning directly on the container wall (which would create a touching-cap).
+    let mustContinueStraight = false;
     if (
       curEdge >= 0 &&
       vertIsTerm[curVert] === 1 &&
       vertTermEnt[curVert] !== fromEnt &&
       vertTermEnt[curVert] !== toEnt
     ) {
-      continue;
+      const termEnt = scene.entities[vertTermEnt[curVert]];
+      if (!termEnt || termEnt.isContainer !== true) {
+        continue;
+      }
+      mustContinueStraight = true;
     }
 
     const curPrevAxisDir = sc.stPrevAxisDir[curSid];
@@ -2503,6 +2598,9 @@ function searchSingleRouteOnSkeleton(
     const revPrevAxis = curPrevAxisDir !== 4 ? (curPrevAxisDir + 2) & 3 : -1;
 
     for (let nextDir = 0; nextDir < 4; nextDir += 1) {
+      if (mustContinueStraight && nextDir !== curDir) {
+        continue;
+      }
       if (curEdge === -1 && curDir !== 4 && nextDir !== curDir) {
         continue;
       }

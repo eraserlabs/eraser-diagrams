@@ -472,6 +472,113 @@ describe('orthogonal channel-skeleton routing', () => {
     expect(endPt.x).toBeGreaterThanOrEqual(1300);
     expect(endPt.x).toBeLessThanOrEqual(1470);
   });
+
+  it('keeps narrow pass-through child nodes centered and skip-level banner routes hitch-free beneath a wide spanning bar', () => {
+    // Mirrors org-structure-c-suite: 1240px C-suite banner over 160px 2nd-tier VP boxes with
+    // pass-through up+down spines and skip-level connections from nested leads back up to C-suite.
+    const entities: LayoutEntity[] = [
+      { id: 'c-suite', x: 25, y: 15, width: 1240, height: 60 },
+      { id: 'vp-product', x: 85, y: 175, width: 160, height: 60 },
+      { id: 'vp-eng', x: 325, y: 175, width: 160, height: 60 },
+      { id: 'vp-design', x: 565, y: 175, width: 160, height: 60 },
+      { id: 'vp-infra', x: 805, y: 175, width: 160, height: 60 },
+      { id: 'grp-product', x: 25, y: 315, width: 280, height: 200, isContainer: true },
+      { id: 'lead-product', x: 45, y: 375, width: 120, height: 50 },
+      { id: 'grp-eng', x: 345, y: 315, width: 280, height: 200, isContainer: true },
+      { id: 'lead-eng', x: 365, y: 375, width: 120, height: 50 },
+      { id: 'grp-design', x: 665, y: 315, width: 280, height: 200, isContainer: true },
+      { id: 'lead-design', x: 685, y: 375, width: 120, height: 50 },
+      { id: 'grp-infra', x: 985, y: 315, width: 280, height: 200, isContainer: true },
+      { id: 'lead-infra', x: 1005, y: 375, width: 120, height: 50 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      { requestIndex: 0, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 1, face: 'up' } },
+      { requestIndex: 1, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 2, face: 'up' } },
+      { requestIndex: 2, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 3, face: 'up' } },
+      { requestIndex: 3, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 4, face: 'up' } },
+      { requestIndex: 4, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 5, face: 'up' } },
+      { requestIndex: 5, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 7, face: 'up' } },
+      { requestIndex: 6, from: { entityIndex: 3, face: 'down' }, to: { entityIndex: 9, face: 'up' } },
+      { requestIndex: 7, from: { entityIndex: 4, face: 'down' }, to: { entityIndex: 11, face: 'up' } },
+      { requestIndex: 8, from: { entityIndex: 6, face: 'up' }, to: { entityIndex: 0, face: 'down' } },
+      { requestIndex: 9, from: { entityIndex: 8, face: 'up' }, to: { entityIndex: 0, face: 'down' } },
+      { requestIndex: 10, from: { entityIndex: 10, face: 'up' }, to: { entityIndex: 0, face: 'down' } },
+      { requestIndex: 11, from: { entityIndex: 12, face: 'up' }, to: { entityIndex: 0, face: 'down' } },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+
+    // Every 2nd-tier VP box stays centered and preserves a collinear up/down pass-through spine.
+    for (let i = 0; i < 4; i += 1) {
+      const vp = entities[i + 1];
+      const cx = vp.x + vp.width / 2;
+      const inRoute = res.routes[i];
+      const outRoute = res.routes[i + 4];
+      const inX = inRoute[inRoute.length - 1].x;
+      const outX = outRoute[0].x;
+      expect(inRoute.length).toBe(2);
+      expect(Math.abs(inX - cx)).toBeLessThanOrEqual(4);
+      expect(Math.abs(inX - outX)).toBeLessThanOrEqual(2);
+    }
+
+    // Skip-level routes through the gaps around vp-product and between vp-eng/vp-design must
+    // enter c-suite cleanly with 2 bends (4 points) and zero micro-hitches.
+    expect(res.routes[8].length).toBe(4);
+    expect(res.routes[9].length).toBe(4);
+  });
+
+  it('passes container-to-container routes straight across transparent container walls with safe leaf clearance and avoids diving under enclosing containers', () => {
+    // Mirrors pp-shionogi-bottom-span-fit: stacked wide containers where a straight cross-tier
+    // container link must pass cleanly through an intermediate container without hitching on its
+    // border port or grazing an internal leaf, and commit repair must not dive under g_enterprise.
+    const entities: LayoutEntity[] = [
+      { id: 'g_workspace', x: 15, y: 425, width: 1240, height: 160, isContainer: true },
+      { id: 'claudec', x: 725, y: 490, width: 50, height: 50 },
+      { id: 'g_bedrock', x: 15, y: 605, width: 1240, height: 160, isContainer: true },
+      { id: 'sonnet', x: 175, y: 670, width: 50, height: 50 },
+      { id: 'opus', x: 525, y: 670, width: 50, height: 50 },
+      { id: 'nova', x: 875, y: 670, width: 50, height: 50 },
+      { id: 'g_data', x: 15, y: 785, width: 1240, height: 160, isContainer: true },
+      { id: 'opensearch', x: 845, y: 850, width: 50, height: 50 },
+      { id: 'kb', x: 1045, y: 850, width: 50, height: 50 },
+      { id: 'g_enterprise', x: 15, y: 965, width: 1240, height: 150, isContainer: true },
+      { id: 'sp', x: 65, y: 1030, width: 50, height: 50 },
+      { id: 'veeva', x: 265, y: 1030, width: 50, height: 50 },
+      { id: 'fda', x: 465, y: 1030, width: 50, height: 50 },
+      { id: 'cdl', x: 655, y: 1030, width: 50, height: 50 },
+      { id: 'pubs', x: 845, y: 1030, width: 50, height: 50 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      { requestIndex: 0, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 3, face: 'up' } },
+      { requestIndex: 1, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 2, face: 'up' } },
+      { requestIndex: 2, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 6, face: 'up' } },
+      { requestIndex: 3, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 6, face: 'up' } },
+      { requestIndex: 4, from: { entityIndex: 10, face: 'up' }, to: { entityIndex: 8, face: 'down' } },
+      { requestIndex: 5, from: { entityIndex: 11, face: 'up' }, to: { entityIndex: 8, face: 'down' } },
+      { requestIndex: 6, from: { entityIndex: 12, face: 'up' }, to: { entityIndex: 7, face: 'down' } },
+      { requestIndex: 7, from: { entityIndex: 13, face: 'up' }, to: { entityIndex: 7, face: 'down' } },
+      { requestIndex: 8, from: { entityIndex: 14, face: 'up' }, to: { entityIndex: 8, face: 'down' } },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+
+    // claudec -> sonnet must take a crisp 2-bend route without hitching around container ports.
+    expect(res.routes[0].length).toBe(4);
+    // g_workspace -> g_data passes straight through g_bedrock (0 bends) with >= 16px clearance off nova.
+    expect(res.routes[2].length).toBe(2);
+    const r5x = res.routes[2][0].x;
+    const nova = entities[5];
+    expect(Math.min(Math.abs(r5x - nova.x), Math.abs(r5x - (nova.x + nova.width)))).toBeGreaterThanOrEqual(
+      16,
+    );
+    // sp -> kb stays cleanly above g_enterprise's bottom border (never diving underneath).
+    const gEnterpriseBottom = entities[9].y + entities[9].height;
+    for (const pt of res.routes[4]) {
+      expect(pt.y).toBeLessThan(gEnterpriseBottom);
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {
