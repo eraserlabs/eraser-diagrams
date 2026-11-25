@@ -19,8 +19,6 @@ export interface EntityRouteEndpoint {
   readonly authoredTrack?: number;
   /** Hard track constraint used during repair or pin enforcement. */
   readonly repairPinTrack?: number;
-  /** Soft attachment ideal derived from entity-owned port geometry after face selection. */
-  readonly preferredTrack?: number;
   /** Endpoints on the same entity face with this group share one track. */
   readonly portGroup?: number;
 }
