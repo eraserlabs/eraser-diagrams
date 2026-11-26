@@ -579,6 +579,144 @@ describe('orthogonal channel-skeleton routing', () => {
       expect(pt.y).toBeLessThan(gEnterpriseBottom);
     }
   });
+
+  it('orders up-then-left departures past a recessed table without crossing', () => {
+    // Ported from PR #39: `users` sits 6px recessed behind `countries`; a route rising through
+    // the gutter and peeling left into `users` must take the left track so it does not cross a
+    // route rising past `users` into `countries`.
+    const entities: LayoutEntity[] = [
+      { id: 'countries', x: 0, y: 540, width: 214, height: 154 },
+      { id: 'users', x: 7, y: 737, width: 201, height: 230 },
+      { id: 'sellers', x: 358, y: 676, width: 230, height: 230 },
+      { id: 'carts', x: 777, y: 1106, width: 201, height: 154 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 2, face: 'left', authoredTrack: 811 },
+        to: { entityIndex: 0, face: 'right', authoredTrack: 602 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 3, face: 'left', authoredTrack: 1203 },
+        to: { entityIndex: 1, face: 'right', authoredTrack: 796 },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      expect(countProperCrossings(res.routes[0], res.routes[1])).toBe(0);
+      const sellersX = res.routes[0][1].x;
+      const cartsX = res.routes[1][res.routes[1].length - 2].x;
+      expect(cartsX).toBeGreaterThan(214);
+      expect(cartsX).toBeLessThan(sellersX);
+    }
+  });
+
+  it('routes a sparse contending chain past a recessed table without crossings', () => {
+    // Ported from PR #39: acyclic contention chain 2 < 0 < 1 where routes 2 and 1 never overlap.
+    const entities: LayoutEntity[] = [
+      { id: 'countries', x: 0, y: 540, width: 214, height: 154 },
+      { id: 'users', x: 7, y: 737, width: 201, height: 230 },
+      { id: 'sellers', x: 358, y: 676, width: 230, height: 230 },
+      { id: 'warehouses', x: 763, y: 528, width: 230, height: 192 },
+      { id: 'reviews', x: 777, y: 886, width: 201, height: 268 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 2, face: 'left', authoredTrack: 811 },
+        to: { entityIndex: 0, face: 'right', authoredTrack: 602 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 3, face: 'left', authoredTrack: 656 },
+        to: { entityIndex: 0, face: 'right', authoredTrack: 602 },
+      },
+      {
+        requestIndex: 2,
+        from: { entityIndex: 4, face: 'left', authoredTrack: 926 },
+        to: { entityIndex: 1, face: 'right', authoredTrack: 796 },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      let crossings = 0;
+      for (let i = 0; i < res.routes.length; i += 1) {
+        for (let j = i + 1; j < res.routes.length; j += 1) {
+          crossings += countProperCrossings(res.routes[i], res.routes[j]);
+        }
+      }
+      expect(crossings).toBe(0);
+      const sellersX = res.routes[0][1].x;
+      const warehousesX = res.routes[1][1].x;
+      const reviewsX = res.routes[2][1].x;
+      expect(reviewsX).toBeGreaterThan(214);
+      expect(reviewsX).toBeLessThan(sellersX);
+      expect(sellersX).toBeLessThan(warehousesX);
+    }
+  });
+
+  it('keeps an interior vertical run cleared off an endpoint entity own wall', () => {
+    // Ported from PR #39: `carts.left@300 -> users.right@40` must not hug `users`'s own right
+    // wall (x = 100) when turning in the open 200px gutter between `users` and `carts`.
+    const entities: LayoutEntity[] = [
+      { id: 'users', x: 0, y: 0, width: 100, height: 200 },
+      { id: 'carts', x: 300, y: 260, width: 100, height: 80 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'left', authoredTrack: 300 },
+        to: { entityIndex: 0, face: 'right', authoredTrack: 40 },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      const pts = res.routes[0];
+      expect(pts.length).toBe(4);
+      const turnX = pts[1].x;
+      expect(turnX).toBeGreaterThanOrEqual(120);
+      expect(turnX).toBeLessThanOrEqual(280);
+    }
+  });
+
+  it('staggers labels longitudinally on tightly-packed parallel straight wires without adding bends or pushing labels offline', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'c', x: 10, y: 180, width: 20, height: 20 },
+      { id: 'd', x: 270, y: 180, width: 20, height: 20 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        labelSize: { width: 80, height: 10 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 0, face: 'right' },
+        to: { entityIndex: 1, face: 'left' },
+        labelSize: { width: 80, height: 10 },
+      },
+    ];
+    const res = executeOrthogonalRouting(makeManager(entities), requests, { mode: 'commit' });
+    expect(res.failedRequestIndexes).toEqual([]);
+    expect(res.routes[0].length).toBe(2);
+    expect(res.routes[1].length).toBe(2);
+    expect(res.labels).toHaveLength(2);
+    for (const label of res.labels) {
+      expect(label.state).toBe('on-line');
+      expect(label.collisions).toEqual({ entity: 0, line: 0, label: 0 });
+    }
+    const [a, b] = res.labels.map((l) => l.rect);
+    expect(a.x + a.width < b.x || b.x + b.width < a.x).toBe(true);
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {

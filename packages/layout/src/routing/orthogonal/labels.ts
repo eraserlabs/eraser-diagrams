@@ -643,7 +643,7 @@ export function applyParallelLabelStepBreathing(
       size: req.labelSize,
       fromEnt: isPointEndpoint(req.from) ? -1 : req.from.entityIndex,
       toEnt: isPointEndpoint(req.to) ? -1 : req.to.entityIndex,
-      hasLineCollision: lab.collisions.line > 0 || lab.state === 'forced-offline',
+      hasLineCollision: lab.collisions.line > 0 || lab.state !== 'on-line',
     });
   }
 
@@ -699,7 +699,8 @@ export function applyParallelLabelStepBreathing(
         .map((idx) => axisCands[idx])
         .sort((a, b) => a.track - b.track || a.routeIndex - b.routeIndex);
       const collidingCount = cluster.filter((c) => c.hasLineCollision).length;
-      if (collidingCount < 2) {
+      const hasOffline = cluster.some((c) => labels[c.labelIdx].state !== 'on-line');
+      if (collidingCount < 2 && !hasOffline) {
         continue;
       }
 
@@ -712,17 +713,100 @@ export function applyParallelLabelStepBreathing(
       }
 
       const m = cluster.length;
-      const pitch = Math.ceil(maxCross) + 8;
-      const bundleMid = (cluster[0].track + cluster[m - 1].track) * 0.5;
-      const idealStart = Math.round(bundleMid - (m - 1) * pitch * 0.5);
       const clusterRouteSet = new Set(cluster.map((c) => c.routeIndex));
-
-      // Build segment index of all OTHER routes (outside this cluster) for collision checks.
       const nonClusterRoutes = outRoutes.map((pts, rIdx) => (clusterRouteSet.has(rIdx) ? [] : pts));
       const otherSegTree = makeSegmentIndex(nonClusterRoutes);
       const otherLabelRects = outLabels
         .filter((l) => !clusterRouteSet.has(l.routeIndex))
         .map((l) => l.rect);
+
+      // First try zero-bend longitudinal staggering along the shared span: if every member's
+      // on-line label clears sibling tracks, obstacles, other routes, and neighboring labels when
+      // evenly staggered along [ovLo, ovHi], keep all routes straight and place every label on-line!
+      const totalTravelNeed =
+        cluster.reduce((sum, c) => sum + c.travelExtent, 0) + (m - 1) * (LABEL_PADDING_PX + 4);
+      const endMargin = TERMINAL_CLEARANCE_PX + ARROWHEAD_EXTRA_PX + 2;
+      const usableSpan = ovHi - ovLo - 2 * endMargin;
+      if (usableSpan >= totalTravelNeed) {
+        const extraGap = (usableSpan - totalTravelNeed) / (m + 1);
+        let cursor = ovLo + endMargin + extraGap;
+        const staggeredLabels: OrthogonalLabelPlacement[] = [];
+        let staggerOk = true;
+        for (let k = 0; k < m; k += 1) {
+          const c = cluster[k];
+          const center = cursor + c.travelExtent * 0.5;
+          cursor += c.travelExtent + LABEL_PADDING_PX + 4 + extraGap;
+          const rect = centeredLabelRect(axis, center, c.track, c.size);
+          if (scene.countObstaclesInRect(rect, c.fromEnt, c.toEnt) > 0) {
+            staggerOk = false;
+            break;
+          }
+          // Must clear every sibling wire in this cluster (strictly with 2px pad).
+          const padded: PositionProps = {
+            x: rect.x - 2,
+            y: rect.y - 2,
+            width: rect.width + 4,
+            height: rect.height + 4,
+          };
+          for (let j = 0; j < m; j += 1) {
+            if (j === k) {
+              continue;
+            }
+            const sib = cluster[j];
+            const sibA = axisPoint(axis, sib.lo, sib.track);
+            const sibB = axisPoint(axis, sib.hi, sib.track);
+            if (segmentPiercesRectStrict(sibA, sibB, padded)) {
+              staggerOk = false;
+              break;
+            }
+          }
+          if (!staggerOk) {
+            break;
+          }
+          for (const othRect of otherLabelRects) {
+            if (rectsStrictlyOverlap(rect, othRect, LABEL_PADDING_PX)) {
+              staggerOk = false;
+              break;
+            }
+          }
+          if (!staggerOk) {
+            break;
+          }
+          let hitsOtherLine = false;
+          otherSegTree.forEachIntersectingBounds(
+            rect.x - LABEL_LINE_CLEARANCE_PX,
+            rect.y - LABEL_LINE_CLEARANCE_PX,
+            rect.x + rect.width + LABEL_LINE_CLEARANCE_PX,
+            rect.y + rect.height + LABEL_LINE_CLEARANCE_PX,
+            (oSeg) => {
+              if (segmentPiercesRectStrict(oSeg.from, oSeg.to, padded)) {
+                hitsOtherLine = true;
+              }
+            },
+          );
+          if (hitsOtherLine) {
+            staggerOk = false;
+            break;
+          }
+          staggeredLabels.push({
+            routeIndex: c.routeIndex,
+            rect,
+            state: 'on-line',
+            segmentIndex: c.segIndex,
+            collisions: { entity: 0, line: 0, label: 0 },
+          });
+        }
+        if (staggerOk) {
+          for (let k = 0; k < m; k += 1) {
+            outLabels[cluster[k].labelIdx] = staggeredLabels[k];
+          }
+          continue;
+        }
+      }
+
+      const pitch = Math.ceil(maxCross) + 8;
+      const bundleMid = (cluster[0].track + cluster[m - 1].track) * 0.5;
+      const idealStart = Math.round(bundleMid - (m - 1) * pitch * 0.5);
 
       // Try centered symmetric fan first, then gentle shifts if an obstacle borders one side.
       const shifts = [0, -16, 16, -32, 32, -pitch * 0.5, pitch * 0.5];
