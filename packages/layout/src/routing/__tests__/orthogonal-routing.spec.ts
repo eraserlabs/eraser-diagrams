@@ -717,6 +717,59 @@ describe('orthogonal channel-skeleton routing', () => {
     const [a, b] = res.labels.map((l) => l.rect);
     expect(a.x + a.width < b.x || b.x + b.width < a.x).toBe(true);
   });
+
+  it('prevents head-on collinear overlap between opposing pinned row stubs on side-by-side ported entities', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'topLeft', x: 100, y: 40, width: 200, height: 140 },
+      { id: 'topRight', x: 660, y: 200, width: 200, height: 140 },
+      { id: 'botLeft', x: 100, y: 300, width: 200, height: 160 },
+      { id: 'botRight', x: 364, y: 300, width: 200, height: 160 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 3, face: 'left', authoredTrack: 340, portGroup: 0 },
+        to: { entityIndex: 0, face: 'right', authoredTrack: 100, portGroup: 1 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 2, face: 'right', authoredTrack: 340, portGroup: 2 },
+        to: { entityIndex: 1, face: 'left', authoredTrack: 260, portGroup: 3 },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      const fromRightTurnX = res.routes[0][1].x; // leaves botRight.left (364) heading left
+      const fromLeftTurnX = res.routes[1][1].x; // leaves botLeft.right (300) heading right
+      // Stubs at y=340 must stay strictly disjoint: [300..fromLeftTurnX] < [fromRightTurnX..364].
+      expect(fromLeftTurnX).toBeLessThan(fromRightTurnX);
+    }
+  });
+
+  it('collapses skeleton micro-jogs caused by slight width differences across stacked ERD tables', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'academic_records', x: 200, y: 40, width: 242, height: 270 },
+      { id: 'program_history', x: 205, y: 358, width: 232, height: 270 },
+      { id: 'prospectus_grades', x: 620, y: 40, width: 256, height: 270 },
+      { id: 'documents', x: 620, y: 358, width: 256, height: 270 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 3, face: 'left', authoredTrack: 520, portGroup: 0 },
+        to: { entityIndex: 0, face: 'right', authoredTrack: 101, portGroup: 1 },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      // Clean Z-route (4 points = 2 bends), no 3px staircase micro-jog between stacked tables.
+      expect(res.routes[0].length).toBe(4);
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {

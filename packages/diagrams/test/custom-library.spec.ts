@@ -86,7 +86,7 @@ test('custom vocabulary lays out: measured boxes, containment, center-to-center 
   });
 
   // Connection is routed face-to-face between the two measured cards, orthogonally.
-  expect(run.layout.connections['flow-1']!.d).toBe('M180 83L400 83');
+  expect(run.layout.connections['flow-1']!.d).toBe('M180 84L400 84');
 
   // Containment stays a flat-DOM paint order, keyed off containerId alone.
   await expect(page.locator('#eraser-scene > [data-mdp-id]')).toHaveCount(4);

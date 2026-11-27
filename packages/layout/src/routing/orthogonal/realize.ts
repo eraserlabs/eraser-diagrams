@@ -129,6 +129,7 @@ export function realizeTopologies(
 ): RealizationOutput {
   const tOrder = performance.now();
   const plan = buildOrderingPlan(requests, topologies);
+  resolveOpposingPinnedStubOrder(scene, topologies, plan);
   const orderingMs = performance.now() - tOrder;
 
   let qpComponents = 0;
@@ -273,6 +274,107 @@ function syncTravelSpans(plan: OrderingPlan): void {
     const end = run.nextRun >= 0 ? plan.runs[run.nextRun].track : axisStart(run.to, run.axis);
     run.travelLow = Math.min(start, end);
     run.travelHigh = Math.max(start, end);
+  }
+}
+
+/**
+ * Prevent head-on collinear overlap between two opposite-going pinned terminal stubs on the exact
+ * same fixed track (e.g. side-by-side ERD/ClassBox rows leaving facing walls at the same Y):
+ * if their perpendicular turn runs started inverted (`vRight < vLeft`) on different skeleton rails
+ * in the same clear gap, swap their initial tracks so the visibility DAG orders `vLeft < vRight`.
+ */
+function resolveOpposingPinnedStubOrder(
+  scene: RoutingScene,
+  topologies: readonly (RouteTopology | undefined)[],
+  plan: OrderingPlan,
+): void {
+  interface PinnedStub {
+    readonly run: RouteRun;
+    readonly turnRun: RouteRun;
+    readonly anchor: number;
+    readonly outDir: 1 | -1;
+  }
+  const byAxis: [PinnedStub[], PinnedStub[]] = [[], []];
+  for (const run of plan.runs) {
+    if (run.adopted || (run.isFromTerminal && run.isToTerminal)) {
+      continue;
+    }
+    const topo = topologies[run.routeIndex];
+    if (!topo) {
+      continue;
+    }
+    let anchor: number;
+    let turnRunId: number;
+    let outDir: 1 | -1;
+    if (
+      run.isFromTerminal &&
+      (isPointEndpoint(topo.from) || topo.from.authoredTrack !== undefined) &&
+      run.nextRun >= 0
+    ) {
+      anchor = axisStart(run.from, run.axis);
+      turnRunId = run.nextRun;
+      outDir = run.dir;
+    } else if (
+      run.isToTerminal &&
+      (isPointEndpoint(topo.to) || topo.to.authoredTrack !== undefined) &&
+      run.prevRun >= 0
+    ) {
+      anchor = axisStart(run.to, run.axis);
+      turnRunId = run.prevRun;
+      outDir = -run.dir as 1 | -1;
+    } else {
+      continue;
+    }
+    const turnRun = plan.runs[turnRunId];
+    if (turnRun.adopted || turnRun.isFromTerminal || turnRun.isToTerminal) {
+      continue;
+    }
+    byAxis[run.axis === 'x' ? 0 : 1].push({ run, turnRun, anchor, outDir });
+  }
+
+  let changed = false;
+  for (let ai = 0; ai < 2; ai += 1) {
+    const stubs = byAxis[ai];
+    const axis: Axis = ai === 0 ? 'x' : 'y';
+    for (let i = 0; i < stubs.length; i += 1) {
+      for (let j = i + 1; j < stubs.length; j += 1) {
+        const a = stubs[i];
+        const b = stubs[j];
+        if (
+          a.run.routeIndex === b.run.routeIndex ||
+          a.outDir === b.outDir ||
+          plan.varOfRun[a.run.id] === plan.varOfRun[b.run.id] ||
+          Math.abs(a.run.track - b.run.track) > ORTHOGONAL_EPSILON
+        ) {
+          continue;
+        }
+        const lo = a.outDir > 0 ? a : b;
+        const hi = a.outDir > 0 ? b : a;
+        if (lo.anchor >= hi.anchor - ORTHOGONAL_EPSILON) {
+          continue;
+        }
+        if (lo.turnRun.track <= hi.turnRun.track + ORTHOGONAL_EPSILON) {
+          continue;
+        }
+        const tLo = hi.turnRun.track;
+        const tHi = lo.turnRun.track;
+        if (tLo <= lo.anchor + MIN_LEG_LENGTH_PX || tHi >= hi.anchor - MIN_LEG_LENGTH_PX) {
+          continue;
+        }
+        const pLoA = axisPoint(axis, tLo, lo.turnRun.travelLow);
+        const pLoB = axisPoint(axis, tLo, lo.turnRun.travelHigh);
+        const pHiA = axisPoint(axis, tHi, hi.turnRun.travelLow);
+        const pHiB = axisPoint(axis, tHi, hi.turnRun.travelHigh);
+        if (scene.segmentClear(pLoA, pLoB) && scene.segmentClear(pHiA, pHiB)) {
+          lo.turnRun.track = tLo;
+          hi.turnRun.track = tHi;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) {
+    syncTravelSpans(plan);
   }
 }
 

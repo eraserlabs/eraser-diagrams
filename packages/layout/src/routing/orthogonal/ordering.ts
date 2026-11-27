@@ -273,6 +273,16 @@ function compareCoincidentRuns(
       return { order: voteNeg, forced: false };
     }
     // Opposite departures mean a forced crossing exists along this shared trunk.
+    // Never force a head-on collinear overlap between two opposite-going pinned stubs
+    // that share the exact same fixed track (e.g. side-by-side ERD/ClassBox rows)!
+    const negPinnedHeadOn = hasPinnedOpposingSplit(a, b, -1, runs, topologies);
+    const posPinnedHeadOn = hasPinnedOpposingSplit(a, b, 1, runs, topologies);
+    if (negPinnedHeadOn && !posPinnedHeadOn) {
+      return { order: voteNeg, forced: true };
+    }
+    if (posPinnedHeadOn && !negPinnedHeadOn) {
+      return { order: votePos, forced: true };
+    }
     // Anchor consistently to the canonical lower routeIndex's forward direction so multi-bend
     // shared trunks cross AT MOST ONCE instead of braiding back and forth around corners!
     const loDir = a.routeIndex < b.routeIndex ? a.dir : b.dir;
@@ -290,6 +300,61 @@ function compareCoincidentRuns(
   // and antiparallel multi-edges stay strictly nested with ZERO crossings!
   const tieSign = canonicalPairSignAtRun(a, b, runs);
   return { order: tieSign, forced: false };
+}
+
+/** True when a run's cross-axis track is hard-pinned (adopted, point endpoint, or authoredTrack). */
+function isRunTrackPinned(run: RouteRun, topo: RouteTopology | undefined): boolean {
+  if (run.adopted) {
+    return true;
+  }
+  if (!topo) {
+    return false;
+  }
+  if (
+    run.isFromTerminal &&
+    (isPointEndpoint(topo.from) || topo.from.authoredTrack !== undefined)
+  ) {
+    return true;
+  }
+  if (run.isToTerminal && (isPointEndpoint(topo.to) || topo.to.authoredTrack !== undefined)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * True when `a` and `b` terminate at the exact same travel coordinate in `walkDir` and diverge
+ * in opposite directions onto two pinned perpendicular runs — inverting their order would force
+ * those two opposite-going pinned stubs to collide head-on along their shared fixed track!
+ */
+function hasPinnedOpposingSplit(
+  a: RouteRun,
+  b: RouteRun,
+  walkDir: -1 | 1,
+  runs: readonly RouteRun[],
+  topologies: readonly (RouteTopology | undefined)[],
+): boolean {
+  const endA = walkDir > 0 ? a.travelHigh : a.travelLow;
+  const endB = walkDir > 0 ? b.travelHigh : b.travelLow;
+  if (Math.abs(endA - endB) > ORTHOGONAL_EPSILON) {
+    return false;
+  }
+  const nextIdA = a.dir === walkDir ? a.nextRun : a.prevRun;
+  const nextIdB = b.dir === walkDir ? b.nextRun : b.prevRun;
+  if (nextIdA < 0 || nextIdB < 0) {
+    return false;
+  }
+  const nextA = runs[nextIdA];
+  const nextB = runs[nextIdB];
+  if (
+    !isRunTrackPinned(nextA, topologies[nextA.routeIndex]) ||
+    !isRunTrackPinned(nextB, topologies[nextB.routeIndex])
+  ) {
+    return false;
+  }
+  const turnA = turnCrossDirection(a, nextA);
+  const turnB = turnCrossDirection(b, nextB);
+  return turnA !== 0 && turnA === -turnB;
 }
 
 /**

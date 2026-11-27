@@ -2823,18 +2823,184 @@ function searchSingleRouteOnSkeleton(
       ? ({ ...req.to, face: gFace } satisfies EntityRouteEndpoint)
       : req.to;
 
+  const rawSimplified = simplifyOrthogonalPoints(revPts);
+  const collapsedPts = collapseSkeletonMicroJogs(scene, rawSimplified, resolvedFrom, resolvedTo);
+
   return {
     topology: {
       requestIndex: req.requestIndex,
       from: resolvedFrom,
       to: resolvedTo,
-      points: simplifyOrthogonalPoints(revPts),
+      points: collapsedPts,
       fromInterval: startCand.interval,
       toInterval: gInterval,
       planarWalk: revWalk,
     },
     expanded,
   };
+}
+
+const MAX_MICRO_JOG_PX = 28;
+
+/** Count how many container borders a polyline crosses strictly interior to the container span. */
+function countPolylineContainerCrossings(scene: RoutingScene, pts: readonly XYPoint[]): number {
+  if (scene.containers.length === 0) {
+    return 0;
+  }
+  let count = 0;
+  for (let i = 0; i + 1 < pts.length; i += 1) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const isH = Math.abs(a.y - b.y) <= ORTHOGONAL_EPSILON;
+    const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+    const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+    const tr = isH ? a.y : a.x;
+    for (let ci = 0; ci < scene.containers.length; ci += 1) {
+      const c = scene.entities[scene.containers[ci]];
+      const cLo = isH ? c.x : c.y;
+      const cHi = isH ? c.x + c.width : c.y + c.height;
+      const crossLo = isH ? c.y : c.x;
+      const crossHi = isH ? c.y + c.height : c.x + c.width;
+      if (tr <= crossLo + ORTHOGONAL_EPSILON || tr >= crossHi - ORTHOGONAL_EPSILON) {
+        continue;
+      }
+      if (lo < cLo - ORTHOGONAL_EPSILON && hi > cLo + ORTHOGONAL_EPSILON) {
+        count += 1;
+      }
+      if (lo < cHi - ORTHOGONAL_EPSILON && hi > cHi + ORTHOGONAL_EPSILON) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Collapse unnecessary monotone staircase jogs (`<= 120px`) between two parallel same-direction
+ * skeleton rails (e.g. where a MER channel midpoint rail terminates above a shorter table or where
+ * stacked tables differ slightly in width) into a single straight segment whenever strictly
+ * obstacle-free, terminal-constraint safe, and non-increasing in container border crossings.
+ */
+function collapseSkeletonMicroJogs(
+  scene: RoutingScene,
+  initialPoints: readonly XYPoint[],
+  from: RouteEndpoint,
+  to: RouteEndpoint,
+): XYPoint[] {
+  let pts = initialPoints.map((p) => ({ x: p.x, y: p.y }));
+  if (pts.length < 6) {
+    return pts;
+  }
+  const fromEnt = isPointEndpoint(from) ? -1 : from.entityIndex;
+  const toEnt = isPointEndpoint(to) ? -1 : to.entityIndex;
+  let curContainerCrossings = countPolylineContainerCrossings(scene, pts);
+
+  const segAxisDir = (a: XYPoint, b: XYPoint): { axis: Axis; dir: 1 | -1; len: number } | null => {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    if (Math.abs(dy) <= ORTHOGONAL_EPSILON && Math.abs(dx) > ORTHOGONAL_EPSILON) {
+      return { axis: 'x', dir: dx > 0 ? 1 : -1, len: Math.abs(dx) };
+    }
+    if (Math.abs(dx) <= ORTHOGONAL_EPSILON && Math.abs(dy) > ORTHOGONAL_EPSILON) {
+      return { axis: 'y', dir: dy > 0 ? 1 : -1, len: Math.abs(dy) };
+    }
+    return null;
+  };
+
+  let progress = true;
+  let guard = 0;
+  while (progress && guard < 8 && pts.length >= 6) {
+    progress = false;
+    guard += 1;
+    // Only collapse strictly interior micro-jogs (leaving terminal face ports untouched).
+    for (let k = 2; k + 3 < pts.length; k += 1) {
+      const sPrev = segAxisDir(pts[k - 1], pts[k]);
+      const sJog = segAxisDir(pts[k], pts[k + 1]);
+      const sNext = segAxisDir(pts[k + 1], pts[k + 2]);
+      if (!sPrev || !sJog || !sNext) {
+        continue;
+      }
+      if (sPrev.axis !== sNext.axis || sPrev.dir !== sNext.dir || sJog.axis === sPrev.axis) {
+        continue;
+      }
+      if (sJog.len < 0.5 || sJog.len > MAX_MICRO_JOG_PX) {
+        continue;
+      }
+
+      const mainAxis = sPrev.axis;
+      const trackPrev = mainAxis === 'x' ? pts[k].y : pts[k].x;
+      const trackNext = mainAxis === 'x' ? pts[k + 1].y : pts[k + 1].x;
+
+      // Try collapsing onto `trackNext` (moving `sPrev`) or onto `trackPrev` (moving `sNext`).
+      const tryCollapse = (targetTrack: number, movePrev: boolean): XYPoint[] | null => {
+        const cand = pts.map((p) => ({ x: p.x, y: p.y }));
+        if (movePrev) {
+          const beforeSeg = segAxisDir(pts[k - 2], pts[k - 1]);
+          if (!beforeSeg) {
+            return null;
+          }
+          const beforeStart = mainAxis === 'x' ? pts[k - 2].y : pts[k - 2].x;
+          if ((targetTrack - beforeStart) * beforeSeg.dir < (k === 2 ? 4 : 2)) {
+            return null;
+          }
+          if (mainAxis === 'x') {
+            cand[k - 1].y = targetTrack;
+          } else {
+            cand[k - 1].x = targetTrack;
+          }
+          cand.splice(k, 2);
+        } else {
+          const afterSeg = segAxisDir(pts[k + 2], pts[k + 3]);
+          if (!afterSeg) {
+            return null;
+          }
+          const afterEnd = mainAxis === 'x' ? pts[k + 3].y : pts[k + 3].x;
+          if ((afterEnd - targetTrack) * afterSeg.dir < (k + 3 === pts.length - 1 ? 4 : 2)) {
+            return null;
+          }
+          if (mainAxis === 'x') {
+            cand[k + 2].y = targetTrack;
+          } else {
+            cand[k + 2].x = targetTrack;
+          }
+          cand.splice(k, 2);
+        }
+
+        const simp = simplifyOrthogonalPoints(cand);
+        if (simp.length >= pts.length) {
+          return null;
+        }
+        // Verify every segment is obstacle-free and no interior bend touches any face.
+        for (let i = 0; i + 1 < simp.length; i += 1) {
+          const ignA = i === 0 ? fromEnt : -1;
+          const ignB = i + 1 === simp.length - 1 ? toEnt : -1;
+          if (!scene.segmentClear(simp[i], simp[i + 1], ignA, ignB)) {
+            return null;
+          }
+        }
+        for (let bi = 1; bi + 1 < simp.length; bi += 1) {
+          if (scene.bendTouchesAnyFace(simp[bi])) {
+            return null;
+          }
+        }
+        if (countPolylineContainerCrossings(scene, simp) > curContainerCrossings) {
+          return null;
+        }
+        return simp;
+      };
+
+      const optA = tryCollapse(trackNext, true);
+      const optB = tryCollapse(trackPrev, false);
+      const chosen = optA ?? optB;
+      if (chosen) {
+        pts = chosen;
+        curContainerCrossings = countPolylineContainerCrossings(scene, pts);
+        progress = true;
+        break;
+      }
+    }
+  }
+  return pts;
 }
 
 function splitRailAroundObstacles(
