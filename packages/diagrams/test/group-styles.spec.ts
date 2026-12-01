@@ -358,10 +358,18 @@ for (const tag of ['Lane', 'Pool'] as const) {
       'background-color',
       tag === 'Pool' ? 'rgb(40, 102, 196)' : 'rgba(0, 0, 0, 0)',
     );
+    // Defaults: a Pool's 2px frame round its lanes and its name at the top of its band; a Lane's square corners.
     await expect(page.locator('[data-mdp-id="horiz"] .er-grouplike')).toHaveCSS(
       'border-top-width',
-      tag === 'Pool' ? '1px' : '0px',
+      tag === 'Pool' ? '2px' : '0px',
     );
+    await expect(hHeader).toHaveCSS('justify-content', tag === 'Pool' ? 'flex-end' : 'center');
+    if (tag === 'Lane') {
+      await expect(page.locator('[data-mdp-id="horiz"] .er-grouplike')).toHaveCSS(
+        'border-top-left-radius',
+        '0px',
+      );
+    }
     await expect(hHeader).toHaveCSS('border-bottom-width', '0px');
 
     const vBody = (await page.locator('[data-mdp-id="vert"] .er-grouplike').boundingBox())!;

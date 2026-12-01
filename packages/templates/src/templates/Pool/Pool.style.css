@@ -392,3 +392,8 @@
   color: var(--er-stroke);
   pointer-events: none;
 }
+
+/* The BPMN pool frame, heavier than the dashed lines between its lanes. An authored border width wins. */
+.er-grouplike.er-pool {
+  --er-border-width: 2px;
+}

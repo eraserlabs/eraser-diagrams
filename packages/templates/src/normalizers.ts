@@ -470,6 +470,10 @@ export const stockNormalizers: Record<string, ElementNormalizer> = {
     normalizeGroupLike(element);
   },
   Pool: (element) => {
+    if (element.orientation !== 'vertical' && element.title && typeof element.title === 'object') {
+      // the name reads from the top of its side band
+      (element.title as Record<string, unknown>).hAlign ??= 'right';
+    }
     normalizeGroupLike(element);
     const title = element.title as Record<string, unknown> | undefined;
     if (
