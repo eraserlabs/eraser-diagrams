@@ -14,7 +14,7 @@
     {"tag":"Shape","id":"labels-badge","shape":"rectangle","x":300,"y":900,"width":200,"height":60,"texts":[{"text":"badge below"}],"badge":{"text":"1. not a list ```no fence```","placement":"bottom"}}
   ],
   "connections": [
-    {"tag":"Relationship","id":"labels-line","from":"labels-a","fromPort":"right","to":"labels-b","toPort":"left","endArrowhead":"arrow","label":"calls\n**twice** on `retry`\n\n- not a list\n\n\n> not a quote\n","x":220,"y":855,"points":[{"x":0,"y":0},{"x":360,"y":0}],"labelPlacement":{"x":124,"y":-51,"width":113,"height":102}}
+    {"tag":"Relationship","id":"labels-line","from":"labels-a","fromPort":"right","to":"labels-b","toPort":"left","endArrowhead":"arrow","label":"calls\n**twice** on `retry`\n\n- not a list\n\n\n> not a quote\n","x":220,"y":855,"points":[{"x":0,"y":0},{"x":360,"y":0}],"labelPlacement":{"x":124,"y":-108,"width":113,"height":102}}
   ],
   "scene": {"x":4,"y":4,"width":792,"height":992}
 }

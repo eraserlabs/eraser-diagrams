@@ -34,10 +34,10 @@
     {"tag":"Relationship","id":"r-tri-2","from":"b1","to":"c1","lineWidth":2,"endArrowhead":"triangle","startArrowhead":null,"color":"#1c1c1c","x":480,"y":480,"points":[{"x":0,"y":0},{"x":200,"y":0}]},
     {"tag":"Relationship","id":"r-arrow-4","from":"a2","to":"b2","lineWidth":4,"endArrowhead":"arrow","startArrowhead":"arrow","color":"#1c1c1c","x":160,"y":590,"points":[{"x":0,"y":0},{"x":200,"y":0}]},
     {"tag":"Relationship","id":"r-tri-4","from":"b2","to":"c2","lineWidth":4,"endArrowhead":"triangle","startArrowhead":null,"color":"#1c1c1c","x":480,"y":590,"points":[{"x":0,"y":0},{"x":200,"y":0}]},
-    {"tag":"Relationship","id":"lab-inherit","from":"l0","to":"l1","color":"#c0392b","label":"red line, red label","endArrowhead":"arrow","x":160,"y":710,"points":[{"x":0,"y":0},{"x":220,"y":0}],"labelPlacement":{"x":57,"y":-8,"width":115,"height":17}},
-    {"tag":"Relationship","id":"lab-own","from":"l1","to":"l2","color":"#c0392b","labelColor":"#1f6feb","label":"red line, blue label","endArrowhead":"arrow","x":500,"y":710,"points":[{"x":0,"y":0},{"x":220,"y":0}],"labelPlacement":{"x":44,"y":-8,"width":121,"height":17}},
-    {"tag":"DatabaseRelationship","id":"erd-inherit","from":"erd-a","to":"erd-b","color":"#c0392b","label":"red line, red label","x":200,"y":811,"points":[{"x":0,"y":0},{"x":160,"y":0}],"labelPlacement":{"x":17,"y":-8,"width":115,"height":17}},
-    {"tag":"DatabaseRelationship","id":"erd-own","from":"erd-b","to":"erd-c","color":"#c0392b","labelColor":"#1f6feb","label":"red line, blue label","x":520,"y":811,"points":[{"x":0,"y":0},{"x":160,"y":0}],"labelPlacement":{"x":24,"y":-8,"width":121,"height":17}}
+    {"tag":"Relationship","id":"lab-inherit","from":"l0","to":"l1","color":"#c0392b","label":"red line, red label","endArrowhead":"arrow","x":160,"y":710,"points":[{"x":0,"y":0},{"x":220,"y":0}],"labelPlacement":{"x":52,"y":-8,"width":115,"height":17}},
+    {"tag":"Relationship","id":"lab-own","from":"l1","to":"l2","color":"#c0392b","labelColor":"#1f6feb","label":"red line, blue label","endArrowhead":"arrow","x":500,"y":710,"points":[{"x":0,"y":0},{"x":220,"y":0}],"labelPlacement":{"x":49,"y":-8,"width":121,"height":17}},
+    {"tag":"DatabaseRelationship","id":"erd-inherit","from":"erd-a","to":"erd-b","color":"#c0392b","label":"red line, red label","x":200,"y":811,"points":[{"x":0,"y":0},{"x":160,"y":0}],"labelPlacement":{"x":22,"y":-8,"width":115,"height":17}},
+    {"tag":"DatabaseRelationship","id":"erd-own","from":"erd-b","to":"erd-c","color":"#c0392b","labelColor":"#1f6feb","label":"red line, blue label","x":520,"y":811,"points":[{"x":0,"y":0},{"x":160,"y":0}],"labelPlacement":{"x":19,"y":-8,"width":121,"height":17}}
   ],
   "scene": {"x":24,"y":24,"width":832,"height":861}
 }

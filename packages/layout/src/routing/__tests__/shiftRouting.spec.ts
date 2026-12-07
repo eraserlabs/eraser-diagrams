@@ -231,4 +231,87 @@ describe('shared shift routing', () => {
       }),
     ).toMatchObject({ x: 100 + deltaX, y: 25, points: connection.points });
   });
+
+  it('rejects a deformed shift that collapses onto a sibling connection vertical spine', () => {
+    const layoutManager = new LayoutManager({
+      entities: [
+        { id: 'source', x: 0, y: 0, width: 100, height: 80 },
+        { id: 'targetA', x: 300, y: 120, width: 100, height: 60 },
+        { id: 'targetB', x: 300, y: 240, width: 100, height: 60 },
+      ],
+      connections: [
+        {
+          id: 'c1',
+          from: 'source',
+          to: 'targetA',
+          x: 100,
+          y: 20,
+          points: [
+            [0, 0],
+            [40, 0],
+            [40, 130],
+            [200, 130],
+          ],
+          relativeFromPort: [1, 0.25],
+          relativeToPort: [0, 0.5],
+        },
+        {
+          id: 'c2',
+          from: 'source',
+          to: 'targetB',
+          x: 100,
+          y: 60,
+          points: [
+            [0, 0],
+            [60, 0],
+            [60, 210],
+            [200, 210],
+          ],
+          relativeFromPort: [1, 0.75],
+          relativeToPort: [0, 0.5],
+        },
+      ],
+      primaryDirection: 'right',
+    });
+
+    // Moving `source` right by 30px contracts c1's first leg (40 -> 30) and pushes its vertical
+    // spine from x=140 onto x=160 — directly on top of c2's vertical spine at x=160.
+    layoutManager.updateEntity('source', { deltaX: 30 });
+    const c1 = layoutManager.getConnectionById('c1')!;
+    expect(getShiftedConnection(layoutManager, c1)).toBeUndefined();
+  });
+
+  it('rejects a deformed shift whose parallel segment rides along an ancestor container border', () => {
+    const layoutManager = new LayoutManager({
+      entities: [
+        { id: 'group', x: 0, y: 0, width: 200, height: 160, isContainer: true },
+        { id: 'child', x: 40, y: 40, width: 80, height: 60, containerId: 'group' },
+        { id: 'outside', x: 340, y: 160, width: 80, height: 60 },
+      ],
+      connections: [
+        {
+          id: 'c1',
+          from: 'child',
+          to: 'outside',
+          x: 120,
+          y: 70,
+          points: [
+            [0, 0],
+            [50, 0],
+            [50, 120],
+            [220, 120],
+          ],
+          relativeFromPort: [1, 0.5],
+          relativeToPort: [0, 0.5],
+        },
+      ],
+      primaryDirection: 'right',
+    });
+
+    // Moving `child` right by 50px pushes the vertical spine from x=170 onto x=200 (the exact
+    // right border of ancestor container `group`).
+    layoutManager.updateEntity('child', { deltaX: 50 });
+    const c1 = layoutManager.getConnectionById('c1')!;
+    expect(getShiftedConnection(layoutManager, c1)).toBeUndefined();
+  });
 });

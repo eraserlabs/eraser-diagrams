@@ -1,8 +1,9 @@
 import type { LayoutManager } from '../LayoutManager.js';
-import { getPortDirection } from '../directionUtils.js';
+import { getPortDirection, isHorizontal } from '../directionUtils.js';
 import { addToSet } from '../setUtils.js';
 import type { Direction, LayoutConnection, LayoutEntity, NewConnection } from '../types.js';
-import { buildExternalTextEntities } from './corridor/externalTextGeometry.js';
+import { buildExternalTextEntities } from './externalTextGeometry.js';
+import { normalizePinRange, portRangeUsableSpan } from './ports.js';
 import type { EndpointPins } from './routeConnections.js';
 import {
   absoluteConnectionPoints,
@@ -64,26 +65,55 @@ export function getShiftedConnection(
   const toTranslation: Point | undefined = to
     ? unchangedEntityTranslation(to, layoutManager.getEntityById(initial.to, false, false))
     : [0, 0];
-  const start =
-    fromPin ??
-    (fromTranslation
-      ? [initial.x + fromTranslation[0], initial.y + fromTranslation[1]]
-      : getAbsolutePortFromEntityAndConnection(
-          from,
-          initial.relativeFromPort,
-          true,
-          directions.startDirection,
-        ));
-  const end =
-    toPin ??
-    (toTranslation
-      ? [initialEnd[0] + toTranslation[0], initialEnd[1] + toTranslation[1]]
-      : getAbsolutePortFromEntityAndConnection(
-          to,
-          initial.relativeToPort,
-          true,
-          directions.endDirection,
-        ));
+  const hasEntityTranslation = Boolean(
+    (fromTranslation && (fromTranslation[0] !== 0 || fromTranslation[1] !== 0)) ||
+      (toTranslation && (toTranslation[0] !== 0 || toTranslation[1] !== 0)),
+  );
+  const resolveShiftEnd = (
+    pin: Point | undefined,
+    rangeArg: EndpointPins['fromRange'],
+    entity: LayoutEntity | undefined,
+    translation: Point | undefined,
+    initialPt: Point,
+    relativePort: RelativePortPosition | undefined,
+    direction: Direction,
+  ): Point | undefined => {
+    if (pin) {
+      if (hasEntityTranslation && entity && translation && rangeArg !== undefined) {
+        const range = normalizePinRange(pin, direction, rangeArg, entity);
+        const translated: Point = [initialPt[0] + translation[0], initialPt[1] + translation[1]];
+        const axis = isHorizontal(direction) ? 0 : 1;
+        if (range && Math.abs(translated[axis] - pin[axis]) <= 1e-6) {
+          const [uLo, uHi] = portRangeUsableSpan(range);
+          if (translated[1 - axis] >= uLo - 1e-6 && translated[1 - axis] <= uHi + 1e-6) {
+            return translated;
+          }
+        }
+      }
+      return pin;
+    }
+    return translation
+      ? [initialPt[0] + translation[0], initialPt[1] + translation[1]]
+      : getAbsolutePortFromEntityAndConnection(entity, relativePort, true, direction);
+  };
+  const start = resolveShiftEnd(
+    fromPin,
+    pins?.fromRange,
+    from,
+    fromTranslation,
+    [initial.x, initial.y],
+    initial.relativeFromPort,
+    directions.startDirection,
+  );
+  const end = resolveShiftEnd(
+    toPin,
+    pins?.toRange,
+    to,
+    toTranslation,
+    initialEnd,
+    initial.relativeToPort,
+    directions.endDirection,
+  );
   if (!start || !end) {
     return undefined;
   }
@@ -121,7 +151,9 @@ export function getShiftedConnection(
   if (
     !shifted ||
     checkIfOverlapsEntity(layoutManager, shifted, initial.id) ||
-    checkIfOverlapsSelf(shifted.points)
+    checkIfOverlapsSelf(shifted.points) ||
+    (!isTranslation && checkIfOverlapsConnection(layoutManager, shifted, initial.id)) ||
+    (!isTranslation && checkIfRidesContainerBorder(layoutManager, shifted, initial.id))
   ) {
     return undefined;
   }
@@ -130,13 +162,13 @@ export function getShiftedConnection(
     relativeFromPort: shiftedPort(
       from,
       fromPin ? undefined : connection.relativeFromPort,
-      fromPin ?? [shifted.x, shifted.y],
+      [shifted.x, shifted.y],
       directions.startDirection,
     ),
     relativeToPort: shiftedPort(
       to,
       toPin ? undefined : connection.relativeToPort,
-      toPin ?? absoluteConnectionPoints(shifted).at(-1)!,
+      absoluteConnectionPoints(shifted).at(-1)!,
       directions.endDirection,
     ),
   };
@@ -492,4 +524,197 @@ function checkIfSegmentsIntersect(segmentA: [Point, Point], segmentB: [Point, Po
   }
 
   return true;
+}
+
+/**
+ * Rejects a deformed shift that collapses onto an existing connection's parallel segment
+ * (e.g. multiple outgoing spines squeezed onto `entity.edge + MIN_SEGMENT_LENGTH`). Shared
+ * terminal stubs leaving the exact same pinned port are allowed.
+ */
+function checkIfOverlapsConnection(
+  layoutManager: LayoutManager,
+  geometry: Pick<LayoutConnection, 'x' | 'y' | 'points'>,
+  connectionId: string,
+): boolean {
+  const ptsA = absoluteConnectionPoints(geometry);
+  if (ptsA.length < 2) {
+    return false;
+  }
+  const OVERLAP_SEP_PX = 2;
+  const MIN_TRAVEL_OVERLAP_PX = 1;
+  const SHARED_PORT_TOL_PX = 1;
+
+  let minAX = Number.POSITIVE_INFINITY;
+  let maxAX = Number.NEGATIVE_INFINITY;
+  let minAY = Number.POSITIVE_INFINITY;
+  let maxAY = Number.NEGATIVE_INFINITY;
+  for (const [x, y] of ptsA) {
+    if (x < minAX) {
+      minAX = x;
+    }
+    if (x > maxAX) {
+      maxAX = x;
+    }
+    if (y < minAY) {
+      minAY = y;
+    }
+    if (y > maxAY) {
+      maxAY = y;
+    }
+  }
+
+  for (const other of layoutManager.getConnections()) {
+    if (
+      other.id === connectionId ||
+      other.connectorStyle === 'straight' ||
+      other.connectorStyle === 'arc' ||
+      !hasValidConnectionGeometry(other)
+    ) {
+      continue;
+    }
+    const ptsB = absoluteConnectionPoints(other);
+    if (ptsB.length < 2) {
+      continue;
+    }
+    let minBX = Number.POSITIVE_INFINITY;
+    let maxBX = Number.NEGATIVE_INFINITY;
+    let minBY = Number.POSITIVE_INFINITY;
+    let maxBY = Number.NEGATIVE_INFINITY;
+    for (const [x, y] of ptsB) {
+      if (x < minBX) {
+        minBX = x;
+      }
+      if (x > maxBX) {
+        maxBX = x;
+      }
+      if (y < minBY) {
+        minBY = y;
+      }
+      if (y > maxBY) {
+        maxBY = y;
+      }
+    }
+    if (
+      maxAX + OVERLAP_SEP_PX < minBX ||
+      minAX - OVERLAP_SEP_PX > maxBX ||
+      maxAY + OVERLAP_SEP_PX < minBY ||
+      minAY - OVERLAP_SEP_PX > maxBY
+    ) {
+      continue;
+    }
+
+    for (let i = 0; i + 1 < ptsA.length; i += 1) {
+      const a1 = ptsA[i];
+      const a2 = ptsA[i + 1];
+      const aHoriz = Math.abs(a1[1] - a2[1]) <= 1e-6;
+      const aVert = Math.abs(a1[0] - a2[0]) <= 1e-6;
+      if (!aHoriz && !aVert) {
+        continue;
+      }
+      const aPerp = aHoriz ? a1[1] : a1[0];
+      const aLo = aHoriz ? Math.min(a1[0], a2[0]) : Math.min(a1[1], a2[1]);
+      const aHi = aHoriz ? Math.max(a1[0], a2[0]) : Math.max(a1[1], a2[1]);
+      if (aHi - aLo <= MIN_TRAVEL_OVERLAP_PX) {
+        continue;
+      }
+      const aIsTerm = i === 0 || i === ptsA.length - 2;
+
+      for (let j = 0; j + 1 < ptsB.length; j += 1) {
+        const b1 = ptsB[j];
+        const b2 = ptsB[j + 1];
+        const bHoriz = Math.abs(b1[1] - b2[1]) <= 1e-6;
+        const bVert = Math.abs(b1[0] - b2[0]) <= 1e-6;
+        if (aHoriz !== bHoriz || aVert !== bVert) {
+          continue;
+        }
+        const bPerp = bHoriz ? b1[1] : b1[0];
+        if (Math.abs(aPerp - bPerp) >= OVERLAP_SEP_PX) {
+          continue;
+        }
+        const bLo = bHoriz ? Math.min(b1[0], b2[0]) : Math.min(b1[1], b2[1]);
+        const bHi = bHoriz ? Math.max(b1[0], b2[0]) : Math.max(b1[1], b2[1]);
+        const overlap = Math.min(aHi, bHi) - Math.max(aLo, bLo);
+        if (overlap <= MIN_TRAVEL_OVERLAP_PX) {
+          continue;
+        }
+        // Allow shared terminal stubs leaving the exact same pinned port (e.g. collapsed/merged ports).
+        if (aIsTerm && (j === 0 || j === ptsB.length - 2)) {
+          const termA = i === 0 ? ptsA[0] : ptsA[ptsA.length - 1];
+          const termB = j === 0 ? ptsB[0] : ptsB[ptsB.length - 1];
+          if (
+            Math.abs(termA[0] - termB[0]) <= SHARED_PORT_TOL_PX &&
+            Math.abs(termA[1] - termB[1]) <= SHARED_PORT_TOL_PX
+          ) {
+            continue;
+          }
+        }
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Rejects a deformed shift whose parallel segment rides along an ancestor container's border wall
+ * (since `checkIfOverlapsEntity` exempts ancestor containers to allow perpendicular crossings).
+ */
+function checkIfRidesContainerBorder(
+  layoutManager: LayoutManager,
+  geometry: Pick<LayoutConnection, 'x' | 'y' | 'points'>,
+  connectionId: string,
+): boolean {
+  const current = layoutManager.getConnectionById(connectionId);
+  if (!current) {
+    return false;
+  }
+  const ancestorIds = new Set<string>();
+  addToSet(ancestorIds, layoutManager.getAllContainerIds(current.from));
+  addToSet(ancestorIds, layoutManager.getAllContainerIds(current.to));
+  ancestorIds.delete(current.from);
+  ancestorIds.delete(current.to);
+  if (ancestorIds.size === 0) {
+    return false;
+  }
+
+  const pts = absoluteConnectionPoints(geometry);
+  const BORDER_TOL_PX = 2;
+  for (const containerId of ancestorIds) {
+    const box = layoutManager.getEntityById(containerId);
+    if (!box) {
+      continue;
+    }
+    const minX = box.x;
+    const maxX = box.x + box.width;
+    const minY = box.y;
+    const maxY = box.y + box.height;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[i + 1];
+      if (Math.abs(y1 - y2) <= 1e-6) {
+        const lo = Math.min(x1, x2);
+        const hi = Math.max(x1, x2);
+        if (
+          hi - lo > 1 &&
+          (Math.abs(y1 - minY) <= BORDER_TOL_PX || Math.abs(y1 - maxY) <= BORDER_TOL_PX) &&
+          Math.min(hi, maxX) - Math.max(lo, minX) > 1
+        ) {
+          return true;
+        }
+      } else if (Math.abs(x1 - x2) <= 1e-6) {
+        const lo = Math.min(y1, y2);
+        const hi = Math.max(y1, y2);
+        if (
+          hi - lo > 1 &&
+          (Math.abs(x1 - minX) <= BORDER_TOL_PX || Math.abs(x1 - maxX) <= BORDER_TOL_PX) &&
+          Math.min(hi, maxY) - Math.max(lo, minY) > 1
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }

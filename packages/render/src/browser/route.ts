@@ -207,9 +207,18 @@ function authoredPortRequest(
   // routeConnections skips resolvePortPins whenever `endpointPins` is provided.
   const resolved = resolvePortPins(manager, connection);
   const endpointPins: EndpointPins = {
-    ...resolved,
-    ...(pinnedFrom ? { from: pinnedFrom } : {}),
-    ...(pinnedTo ? { to: pinnedTo } : {}),
+    ...(pinnedFrom
+      ? { from: pinnedFrom }
+      : {
+          ...(resolved?.from ? { from: resolved.from } : {}),
+          ...(resolved?.fromRange !== undefined ? { fromRange: resolved.fromRange } : {}),
+        }),
+    ...(pinnedTo
+      ? { to: pinnedTo }
+      : {
+          ...(resolved?.to ? { to: resolved.to } : {}),
+          ...(resolved?.toRange !== undefined ? { toRange: resolved.toRange } : {}),
+        }),
   };
 
   return { connection, endpointPins };

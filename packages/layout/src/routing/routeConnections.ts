@@ -2,6 +2,7 @@ import { getPortDirection, isHorizontal } from '../directionUtils.js';
 import { LayoutManager } from '../LayoutManager.js';
 import { simplifyCollinearPoints } from './polylineUtils.js';
 import type {
+  AxisSpan,
   Direction,
   LayoutChange,
   LayoutConnection,
@@ -24,17 +25,16 @@ import {
   storedEndpoint,
 } from './points.js';
 import type { EndpointSide, Point, RelativePortPosition, RoutedConnectionChange } from './types.js';
-import { isPointEndpoint } from './corridor/contract.js';
-import type { RouteEndpoint, RouteSearchRequest } from './corridor/contract.js';
-import { endpointTrackCoordinate, outwardSign, terminalFacePlane } from './corridor/geometry.js';
-import { MIN_TRACK_SEPARATION_PX } from './corridor/spacing.js';
-import type { RealizedLabelPlacement } from './corridor/labelPlacement.js';
+import { isPointEndpoint, MIN_TRACK_SEPARATION_PX } from './contract.js';
+import type { RouteEndpoint, RouteSearchRequest } from './contract.js';
+import { endpointTrackCoordinate, outwardSign, terminalFacePlane } from './geometry.js';
+import { executeOrthogonalRouting } from './orthogonal/execute.js';
+import type { OrthogonalLabelPlacement, OrthogonalRoutingRequest } from './orthogonal/types.js';
 import {
-  executeCorridorRouting,
-  type CorridorRoutingRequest,
-  type RepairPolicy,
-} from './executeCorridorRouting.js';
-import { resolveBatchPortPins } from './ports.js';
+  finalizePortRangesAndGroups,
+  normalizePinRange,
+  resolveBatchPortPins,
+} from './ports.js';
 import { finalizeShiftRoute, getShiftedConnection } from './shiftRouting.js';
 import {
   bindingOf,
@@ -47,6 +47,9 @@ import {
 } from './directLine.js';
 import { hasMeasuredLabel } from './textPlacements.js';
 
+/** Production repair after realization: off, or on within a cooperative wall-clock budget. */
+export type RepairPolicy = false | { readonly timeBudgetMs: number };
+
 /**
  * Repair for committed edits and renders. Gesture ticks and drops, previews, and
  * structural passes that route once per moved entity pass `false` instead.
@@ -57,6 +60,18 @@ export const COMMIT_REPAIR: RepairPolicy = { timeBudgetMs: 100 };
 export interface EndpointPins {
   from?: Point;
   to?: Point;
+  /**
+   * Optional allowable track range along the pinned `from` face when `groupedPinnedPorts` is false:
+   * either an explicit `[min, max]` interval on the face's cross-axis, or a symmetric half-buffer
+   * in px around `from` (`[track - buffer, track + buffer]`).
+   */
+  fromRange?: AxisSpan | number;
+  /**
+   * Optional allowable track range along the pinned `to` face when `groupedPinnedPorts` is false:
+   * either an explicit `[min, max]` interval on the face's cross-axis, or a symmetric half-buffer
+   * in px around `to` (`[track - buffer, track + buffer]`).
+   */
+  toRange?: AxisSpan | number;
 }
 
 export interface ConnectionRoutingRequest {
@@ -78,8 +93,8 @@ export interface RouteConnectionsArgs {
   /** Try shifting valid existing geometry before searching; defaults to true. */
   readonly allowShift?: boolean;
   /**
-   * Combine coincident pinned ports on the same entity face into one spacing group, on every
-   * entity. Entities that declare ports always group theirs.
+   * Merge coincident pinned ports (and ranged named ports) on the same entity face into one
+   * shared track instead of spreading lines across their port range. Defaults to false.
    */
   readonly groupedPinnedPorts?: boolean;
 }
@@ -162,7 +177,7 @@ export function routeConnections({
     pending.set(connection.id, { connection, endpointPins: pins });
   }
 
-  const fallbacks = routeCorridorConnections(routingLayout, pending, repair, groupedPinnedPorts);
+  const fallbacks = routeOrthogonalConnections(routingLayout, pending, repair, groupedPinnedPorts);
   for (const [connectionId, previous] of manualLabels) {
     const routed = routingLayout.getConnectionById(connectionId);
     const kept = routed && !samePath(previous, routed) && keepManualLabel(previous, routed);
@@ -268,7 +283,7 @@ function labelObstacle({
  * solved geometry or a complete fallback change. Unselected incumbents participate
  * at their stored geometry; an unadoptable incumbent is simply left untouched.
  */
-function routeCorridorConnections(
+function routeOrthogonalConnections(
   layoutManager: LayoutManager,
   pending: ReadonlyMap<string, ConnectionRoutingRequest>,
   repair: RepairPolicy,
@@ -294,27 +309,38 @@ function routeCorridorConnections(
   // Failed model commits must not be silently retried or reported as a
   // successfully routed connection.
   try {
-    const execution = executeCorridorRouting(
-      layoutManager,
-      requests.filter((request): request is CorridorRoutingRequest => request !== undefined),
-      { repair },
+    const validRequests = requests.filter(
+      (request): request is OrthogonalRoutingRequest => request !== undefined,
     );
-    if (execution.status === 'completed') {
-      const labelByRoute = new Map(
-        execution.labels?.placements.map((placement) => [placement.routeIndex, placement]) ?? [],
-      );
-      execution.activeRequestIndexes.forEach((requestIndex, localIndex) => {
+    if (validRequests.some((request) => request.adoptedPoints === undefined)) {
+      const execution = executeOrthogonalRouting(layoutManager, validRequests, {
+        mode: repair === false ? 'fast' : 'commit',
+        repairTimeBudgetMs: repair === false ? 0 : repair.timeBudgetMs,
+        fastNegotiationPasses: 2,
+        fastLabelBreathing: true,
+      });
+      const failedIndexes = new Set(execution.failedRequestIndexes);
+      const labelByRoute = new Map<number, OrthogonalLabelPlacement>();
+      for (const placement of execution.labels) {
+        labelByRoute.set(placement.routeIndex, placement);
+      }
+      validRequests.forEach((request, localIndex) => {
+        const requestIndex = request.requestIndex;
+        if (failedIndexes.has(requestIndex)) {
+          return;
+        }
         const input = batch[requestIndex];
         if (!pending.has(input.connection.id)) {
           return;
         }
-        const points =
-          execution.labels?.routePoints[localIndex] ??
-          execution.realization.routes[localIndex].points();
+        const points = execution.routes[localIndex];
+        if (!points || points.length < 2) {
+          return;
+        }
         const change = connectionChange(
           points,
           labelByRoute.get(localIndex),
-          requests[requestIndex]!,
+          request,
           entities,
           input,
         );
@@ -327,7 +353,7 @@ function routeCorridorConnections(
     // Unexpected solver failures still get the same ordinary fallback geometry.
     // Fallback construction and committing deliberately sit outside this catch.
     if (process.env.NODE_ENV !== 'production') {
-      console.error('Corridor routing failed; falling back for', [...pending.keys()], error);
+      console.error('Routing failed; falling back for', [...pending.keys()], error);
     }
   }
 
@@ -449,7 +475,15 @@ function resolveRouteEndpoint(
   const entityIndex = entityIndexById.get(entity.id)!;
   if (pin) {
     const face = getPortDirection(pin, entity);
-    return { entityIndex, face, authoredTrack: isHorizontal(face) ? pin[1] : pin[0], hasArrowhead };
+    const rawRange = side === 'from' ? endpointPins?.fromRange : endpointPins?.toRange;
+    const portRange = normalizePinRange(pin, face, rawRange, entity);
+    return {
+      entityIndex,
+      face,
+      authoredTrack: isHorizontal(face) ? pin[1] : pin[0],
+      ...(portRange ? { portRange } : {}),
+      hasArrowhead,
+    };
   }
   const relativePort = side === 'from' ? connection.relativeFromPort : connection.relativeToPort;
   let face = faces?.[side] ?? authoredEndpointFace(connection, side);
@@ -483,25 +517,8 @@ function buildRouteRequests(
   batch: readonly ConnectionRoutingRequest[],
   pending: ReadonlyMap<string, ConnectionRoutingRequest>,
   groupedPinnedPorts: boolean,
-): (CorridorRoutingRequest | undefined)[] {
+): (OrthogonalRoutingRequest | undefined)[] {
   const entities = layoutManager.getEntities();
-  const portGroups = new Map<string, number>();
-  const groupEndpoint = (endpoint: RouteEndpoint): RouteEndpoint => {
-    if (
-      isPointEndpoint(endpoint) ||
-      endpoint.authoredTrack === undefined ||
-      (!groupedPinnedPorts && !entities[endpoint.entityIndex].ports)
-    ) {
-      return endpoint;
-    }
-    const key = `${endpoint.entityIndex}:${endpoint.face}:${endpoint.authoredTrack}`;
-    let portGroup = portGroups.get(key);
-    if (portGroup === undefined) {
-      portGroup = portGroups.size;
-      portGroups.set(key, portGroup);
-    }
-    return { ...endpoint, portGroup };
-  };
   const entitiesById = layoutManager.getEntitiesMapping();
   const entityIndexById = new Map(entities.map((entity, index) => [entity.id, index]));
   const assignedFaces = assignFaces(
@@ -517,7 +534,7 @@ function buildRouteRequests(
       .map(({ connection }) => connection),
   );
 
-  return batch.map((request, requestIndex) => {
+  const rawRequests = batch.map((request, requestIndex): OrthogonalRoutingRequest | undefined => {
     const { connection, endpointPins } = request;
     const mutable = pending.has(connection.id);
     const faces = assignedFaces.get(connection.id);
@@ -536,14 +553,16 @@ function buildRouteRequests(
       : undefined;
     return {
       requestIndex,
-      from: groupEndpoint(from),
-      to: groupEndpoint(to),
+      from,
+      to,
       adoptedPoints,
       ...(mutable && hasMeasuredLabel(label)
         ? { labelSize: { width: label.width, height: label.height } }
         : {}),
     };
   });
+
+  return finalizePortRangesAndGroups(rawRequests, groupedPinnedPorts);
 }
 
 /** Attachments along one face for a self-loop whose ends would otherwise coincide. */
@@ -584,7 +603,7 @@ function spreadCoincidentSelfLoop(
 
 function connectionChange(
   points: readonly XYPoint[],
-  label: RealizedLabelPlacement | undefined,
+  label: OrthogonalLabelPlacement | undefined,
   request: RouteSearchRequest,
   entities: readonly LayoutEntity[],
   { connection, endpointPins }: ConnectionRoutingRequest,
@@ -593,12 +612,14 @@ function connectionChange(
   for (const side of ['from', 'to'] as const) {
     const point = endpointPins?.[side];
     const endpoint = request[side];
-    if (
-      point &&
-      !isPointEndpoint(endpoint) &&
-      !applyEndpointReanchor(normalizedPoints, side, point, endpoint.face)
-    ) {
-      return undefined;
+    if (point && !isPointEndpoint(endpoint)) {
+      const ok =
+        endpoint.portRange !== undefined && endpoint.authoredTrack === undefined
+          ? applyRangeReanchor(normalizedPoints, side, point, endpoint.face, endpoint.portRange)
+          : applyEndpointReanchor(normalizedPoints, side, point, endpoint.face);
+      if (!ok) {
+        return undefined;
+      }
     }
   }
   const first = normalizedPoints[0];
@@ -672,6 +693,38 @@ function applyEndpointReanchor(
     return false;
   }
   points[terminalIndex] = [...point];
+  return true;
+}
+
+/**
+ * Reanchor a port-ranged terminal onto the exact wall plane while preserving the router's spread
+ * track coordinate inside `portRange`.
+ */
+function applyRangeReanchor(
+  points: Point[],
+  side: EndpointSide,
+  point: Point,
+  face: Direction,
+  portRange: AxisSpan,
+): boolean {
+  if (points.length < 2) {
+    return false;
+  }
+  const terminalIndex = side === 'from' ? 0 : points.length - 1;
+  const terminal = points[terminalIndex];
+  const neighbor = points[side === 'from' ? 1 : points.length - 2];
+  const axis = isHorizontal(face) ? 0 : 1;
+  const track = terminal[1 - axis];
+  const approach = Math.sign(neighbor[axis] - terminal[axis]) || outwardSign(face);
+  if (
+    Math.abs(neighbor[1 - axis] - track) > 1e-6 ||
+    track < portRange[0] - 0.5 ||
+    track > portRange[1] + 0.5 ||
+    approach * (neighbor[axis] - point[axis]) <= 0
+  ) {
+    return false;
+  }
+  points[terminalIndex] = axis === 0 ? [point[0], track] : [track, point[1]];
   return true;
 }
 
