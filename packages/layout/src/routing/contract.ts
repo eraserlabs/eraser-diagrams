@@ -2,6 +2,8 @@ import type { AxisSpan, Direction } from '../types.js';
 
 export const LABEL_LINE_CLEARANCE_PX = 4;
 export const MIN_TRACK_SEPARATION_PX = 8;
+/** Minimum straight runway off a terminal face before a first bend (also used by layered layout column gaps). */
+export const TERMINAL_LEAD_PX = 40;
 /** Inset from a named port band's top/bottom edges so spread lines stay clear of row dividers. */
 export const PORT_RANGE_INSET_PX = 4;
 /** Minimum pitch between spread lines inside a port band before collapsing the whole band to mid. */
