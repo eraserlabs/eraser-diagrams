@@ -3,7 +3,7 @@ import { getPortDirection, isHorizontal } from '../directionUtils.js';
 import { addToSet } from '../setUtils.js';
 import type { Direction, LayoutConnection, LayoutEntity, NewConnection } from '../types.js';
 import { buildExternalTextEntities } from './externalTextGeometry.js';
-import { normalizePinRange } from './ports.js';
+import { normalizePinRange, portRangeUsableSpan } from './ports.js';
 import type { EndpointPins } from './routeConnections.js';
 import {
   absoluteConnectionPoints,
@@ -65,6 +65,10 @@ export function getShiftedConnection(
   const toTranslation: Point | undefined = to
     ? unchangedEntityTranslation(to, layoutManager.getEntityById(initial.to, false, false))
     : [0, 0];
+  const hasEntityTranslation = Boolean(
+    (fromTranslation && (fromTranslation[0] !== 0 || fromTranslation[1] !== 0)) ||
+      (toTranslation && (toTranslation[0] !== 0 || toTranslation[1] !== 0)),
+  );
   const resolveShiftEnd = (
     pin: Point | undefined,
     rangeArg: EndpointPins['fromRange'],
@@ -75,17 +79,15 @@ export function getShiftedConnection(
     direction: Direction,
   ): Point | undefined => {
     if (pin) {
-      if (entity && translation && rangeArg !== undefined) {
+      if (hasEntityTranslation && entity && translation && rangeArg !== undefined) {
         const range = normalizePinRange(pin, direction, rangeArg, entity);
         const translated: Point = [initialPt[0] + translation[0], initialPt[1] + translation[1]];
         const axis = isHorizontal(direction) ? 0 : 1;
-        if (
-          range &&
-          Math.abs(translated[axis] - pin[axis]) <= 1e-6 &&
-          translated[1 - axis] >= range[0] &&
-          translated[1 - axis] <= range[1]
-        ) {
-          return translated;
+        if (range && Math.abs(translated[axis] - pin[axis]) <= 1e-6) {
+          const [uLo, uHi] = portRangeUsableSpan(range);
+          if (translated[1 - axis] >= uLo - 1e-6 && translated[1 - axis] <= uHi + 1e-6) {
+            return translated;
+          }
         }
       }
       return pin;
@@ -158,13 +160,13 @@ export function getShiftedConnection(
     relativeFromPort: shiftedPort(
       from,
       fromPin ? undefined : connection.relativeFromPort,
-      fromPin ?? [shifted.x, shifted.y],
+      [shifted.x, shifted.y],
       directions.startDirection,
     ),
     relativeToPort: shiftedPort(
       to,
       toPin ? undefined : connection.relativeToPort,
-      toPin ?? absoluteConnectionPoints(shifted).at(-1)!,
+      absoluteConnectionPoints(shifted).at(-1)!,
       directions.endDirection,
     ),
   };

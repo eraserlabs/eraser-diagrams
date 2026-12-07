@@ -891,4 +891,77 @@ describe('ERD multi-table named-port routing sanity', () => {
       }
     }
   });
+
+  it('snaps a freshly re-bound static endpoint on a row edge to mid-row, while preserving spread offsets during table drag', () => {
+    const [users, baseTeams] = tables();
+    const teams: LayoutEntity = {
+      ...baseTeams,
+      ports: rows({ id: [30, 30], owner: [60, 40] }),
+    };
+    // Pre-existing route whose `to` endpoint sits on the exact bottom edge of `teams`'s last row
+    // (`owner`: y=130..170 -> 170), simulating an endpoint drop on the bottom edge of a table.
+    const edgeDrop = new LayoutManager({
+      entities: [users, teams],
+      connections: [
+        {
+          id: 'c1',
+          from: 'users',
+          to: 'teams',
+          fromPortId: 'id',
+          toPortId: 'owner',
+          x: 130,
+          y: 60,
+          points: [
+            [0, 0],
+            [135, 0],
+            [135, 110],
+            [270, 110],
+          ],
+          relativeFromPort: [1, 0.4],
+          relativeToPort: [0, 1],
+        },
+      ],
+      primaryDirection: 'right',
+      options: { marginBetweenEntities: 40 },
+    });
+    const dropped = edgeDrop.getConnectionById('c1')!;
+    routeConnections({
+      layoutManager: edgeDrop,
+      repair: false,
+      connectionsToRoute: [{ connection: dropped, endpointPins: resolvePortPins(edgeDrop, dropped) }],
+    });
+    // Snaps to mid-row of `owner` (70 + 60 + 20 = 150), not stuck on the bottom edge 170.
+    expect(absoluteConnectionPoints(edgeDrop.getConnectionById('c1')!).at(-1)).toEqual([400, 150]);
+
+    // Dragging a table with two spread connections on the same row preserves their spread offset
+    // and keeps relativeToPort consistent with the shifted terminals.
+    const twoMgr = layout([users, teams]);
+    routeConnections({
+      layoutManager: twoMgr,
+      repair: false,
+      connectionsToRoute: [
+        { id: 'r1', from: 'users', to: 'teams', fromPortId: 'id', toPortId: 'owner' },
+        { id: 'r2', from: 'users', to: 'teams', fromPortId: 'team_id', toPortId: 'owner' },
+      ],
+    });
+    twoMgr.applyStagedChanges();
+    const y1Before = absoluteConnectionPoints(twoMgr.getConnectionById('r1')!).at(-1)![1];
+    const y2Before = absoluteConnectionPoints(twoMgr.getConnectionById('r2')!).at(-1)![1];
+    expect(Math.abs(y1Before - y2Before)).toBeGreaterThanOrEqual(8);
+
+    twoMgr.updateEntity('teams', { deltaX: 0, deltaY: 20 });
+    routeConnections({
+      layoutManager: twoMgr,
+      repair: false,
+      updates: new Map([['teams', { deltaX: 0, deltaY: 20 }]]),
+    });
+    const r1After = twoMgr.getConnectionById('r1')!;
+    const r2After = twoMgr.getConnectionById('r2')!;
+    const y1After = absoluteConnectionPoints(r1After).at(-1)![1];
+    const y2After = absoluteConnectionPoints(r2After).at(-1)![1];
+    expect(y1After).toBeCloseTo(y1Before + 20, 4);
+    expect(y2After).toBeCloseTo(y2Before + 20, 4);
+    expect(r1After.relativeToPort![1] * teams.height).toBeCloseTo(y1After - (teams.y + 20), 4);
+    expect(r2After.relativeToPort![1] * teams.height).toBeCloseTo(y2After - (teams.y + 20), 4);
+  });
 });
