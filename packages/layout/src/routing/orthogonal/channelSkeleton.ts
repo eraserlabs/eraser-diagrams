@@ -1,7 +1,12 @@
 import { OPPOSITE_DIRECTION } from '../../directionUtils.js';
 import { clamp, intersectPositiveSpans, midpoint } from '../../rangeUtils.js';
 import type { Axis, AxisSpan, Direction, PositionProps, XYPoint } from '../../types.js';
-import { isPointEndpoint, type EntityRouteEndpoint, type RouteEndpoint } from '../contract.js';
+import {
+  isPointEndpoint,
+  portRangeUsableSpan,
+  type EntityRouteEndpoint,
+  type RouteEndpoint,
+} from '../contract.js';
 import {
   axisPoint,
   faceCrossSpan,
@@ -66,6 +71,7 @@ interface FaceAttachNode {
   readonly track: number;
   readonly interval: AxisSpan;
   readonly centerPenalty: number;
+  readonly pinned: boolean;
 }
 
 /** Reusable zero-allocation A* & occupancy scratch buffers attached to a ChannelSkeletonWorld. */
@@ -662,6 +668,7 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
       face: Direction,
       inward: boolean,
       pinTrack?: number,
+      portRange?: AxisSpan,
     ): void => {
       const entity = scene.entities[entityIndex];
       if (!entity) {
@@ -678,7 +685,12 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
       const deg = faceDegree.get(`${entityIndex}:${face}`) ?? 1;
       const isSingleLeaf = entity.isContainer !== true && deg <= 1;
 
-      const addRay = (track: number, interval: AxisSpan, pinned: boolean): void => {
+      const addRay = (
+        track: number,
+        interval: AxisSpan,
+        pinned: boolean,
+        customCenterPen?: number,
+      ): void => {
         const origin = axisPoint(axis, plane, track);
         const rayDir: Direction =
           axis === 'x' ? (sign > 0 ? 'right' : 'left') : sign > 0 ? 'down' : 'up';
@@ -699,15 +711,18 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
         });
         const dev = Math.abs(track - fCenter) / fHalf;
         const isLargeContainer = entity.isContainer === true && fHalf * 2 >= 180;
-        const centerPen = pinned
-          ? 0
-          : isLargeContainer
-            ? dev * dev * 16
-            : isSingleLeaf && dev > 0.55
-              ? 680 * dev * dev
-              : dev > 0.35
-                ? 260 * dev * dev
-                : dev * dev * 45;
+        const centerPen =
+          customCenterPen !== undefined
+            ? customCenterPen
+            : pinned
+              ? 0
+              : isLargeContainer
+                ? dev * dev * 16
+                : isSingleLeaf && dev > 0.55
+                  ? 680 * dev * dev
+                  : dev > 0.35
+                    ? 260 * dev * dev
+                    : dev * dev * 45;
         pendingFaces.push({
           key: fk,
           entityIndex,
@@ -724,6 +739,15 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
 
       if (pinTrack !== undefined) {
         addRay(pinTrack, [pinTrack, pinTrack], true);
+      }
+      if (portRange !== undefined) {
+        const [uLo, uHi] = portRangeUsableSpan(portRange);
+        const uMid = (uLo + uHi) * 0.5;
+        addRay(uMid, portRange, true, 0);
+        if (uHi - uLo > 2) {
+          addRay(uLo, portRange, true, 0.5);
+          addRay(uHi, portRange, true, 0.5);
+        }
       }
       if (seenFaceKey.has(fk)) {
         return;
@@ -845,8 +869,9 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
         }
         const inward = scene.isInwardContainerConnection(ep, opp);
         const pin = ep.authoredTrack ?? ep.repairPinTrack;
-        registerFaceRays(ep.entityIndex, ep.face, inward, pin);
-        if (allowAltFacesBuild) {
+        const portRange = pin === undefined ? ep.portRange : undefined;
+        registerFaceRays(ep.entityIndex, ep.face, inward, pin, portRange);
+        if (allowAltFacesBuild && pin === undefined && portRange === undefined) {
           for (const altFace of ALL_FACES) {
             if (altFace !== ep.face) {
               registerFaceRays(ep.entityIndex, altFace, inward);
@@ -869,11 +894,17 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
         const pTo = terminalFacePlane(toEnt, req.to.face);
         const faceGap = (pTo - pFrom) * sign;
         if (faceGap > ORTHOGONAL_EPSILON) {
-          const spanFrom = faceCrossSpan(fromEnt, req.from.face);
-          const spanTo = faceCrossSpan(toEnt, req.to.face);
+          const fromRanged = req.from.authoredTrack === undefined && req.from.portRange !== undefined;
+          const toRanged = req.to.authoredTrack === undefined && req.to.portRange !== undefined;
+          const spanFrom = fromRanged
+            ? portRangeUsableSpan(req.from.portRange!)
+            : faceCrossSpan(fromEnt, req.from.face);
+          const spanTo = toRanged
+            ? portRangeUsableSpan(req.to.portRange!)
+            : faceCrossSpan(toEnt, req.to.face);
           const cFrom = midpoint(spanFrom);
           const cTo = midpoint(spanTo);
-          const ov = intersectPositiveSpans(spanFrom, spanTo, 0);
+          const ov = intersectPositiveSpans(spanFrom, spanTo, fromRanged || toRanged ? 8 : 0);
           if (ov) {
             const ovMid = (ov[0] + ov[1]) * 0.5;
             const candidates = [ovMid];
@@ -1178,6 +1209,7 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
             track: r.track,
             interval: pf.interval,
             centerPenalty: pf.centerPenalty,
+            pinned: pf.pinned,
           };
           if (list) {
             list.push(node);
@@ -1236,6 +1268,7 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
           track: r.track,
           interval: interval[1] > interval[0] + ORTHOGONAL_EPSILON ? interval : fSpan,
           centerPenalty: dev * dev * 14,
+          pinned: false,
         };
         const list = faceAttachMap.get(wf.key);
         if (list) {
@@ -2252,8 +2285,10 @@ function searchSingleRouteOnSkeleton(
   } else {
     const fromEp = req.from;
     const pin = fromEp.authoredTrack ?? fromEp.repairPinTrack;
+    const portRange = pin === undefined ? fromEp.portRange : undefined;
+    const usableRange = portRange ? portRangeUsableSpan(portRange) : undefined;
     const facesToTry: readonly Direction[] =
-      allowAltFaces && pin === undefined ? ALL_FACES : [fromEp.face];
+      allowAltFaces && pin === undefined && portRange === undefined ? ALL_FACES : [fromEp.face];
     for (let fi = 0; fi < facesToTry.length; fi += 1) {
       const face = facesToTry[fi];
       const list = world.faceAttachments.get(faceKey(fromEp.entityIndex, face, fromInward));
@@ -2266,12 +2301,22 @@ function searchSingleRouteOnSkeleton(
         if (pin !== undefined && Math.abs(att.track - pin) > 0.1) {
           continue;
         }
+        if (usableRange && (att.track < usableRange[0] - 0.1 || att.track > usableRange[1] + 0.1)) {
+          continue;
+        }
+        const iv: AxisSpan = portRange
+          ? (() => {
+              const lo = Math.max(att.interval[0], portRange[0]);
+              const hi = Math.min(att.interval[1], portRange[1]);
+              return hi >= lo ? [lo, hi] : portRange;
+            })()
+          : att.interval;
         startCandidates.push({
           vertexId: att.vertexId,
           requiredOutDir: att.outDir,
           face,
-          interval: att.interval,
-          initCost: att.centerPenalty + altPen,
+          interval: iv,
+          initCost: (portRange ? (att.pinned ? att.centerPenalty : 1) : att.centerPenalty) + altPen,
         });
       }
     }
@@ -2307,8 +2352,10 @@ function searchSingleRouteOnSkeleton(
   } else {
     const toEp = req.to;
     const pin = toEp.authoredTrack ?? toEp.repairPinTrack;
+    const portRange = pin === undefined ? toEp.portRange : undefined;
+    const usableRange = portRange ? portRangeUsableSpan(portRange) : undefined;
     const facesToTry: readonly Direction[] =
-      allowAltFaces && pin === undefined ? ALL_FACES : [toEp.face];
+      allowAltFaces && pin === undefined && portRange === undefined ? ALL_FACES : [toEp.face];
     for (let fi = 0; fi < facesToTry.length; fi += 1) {
       const face = facesToTry[fi];
       const list = world.faceAttachments.get(faceKey(toEp.entityIndex, face, toInward));
@@ -2321,8 +2368,19 @@ function searchSingleRouteOnSkeleton(
         if (pin !== undefined && Math.abs(att.track - pin) > 0.1) {
           continue;
         }
+        if (usableRange && (att.track < usableRange[0] - 0.1 || att.track > usableRange[1] + 0.1)) {
+          continue;
+        }
         const vid = att.vertexId;
-        const extraCost = att.centerPenalty + altPen;
+        const extraCost =
+          (portRange ? (att.pinned ? att.centerPenalty : 1) : att.centerPenalty) + altPen;
+        const iv: AxisSpan = portRange
+          ? (() => {
+              const lo = Math.max(att.interval[0], portRange[0]);
+              const hi = Math.min(att.interval[1], portRange[1]);
+              return hi >= lo ? [lo, hi] : portRange;
+            })()
+          : att.interval;
         if (goalStamp[vid] !== stamp || extraCost < goalExtraCost[vid]) {
           if (goalStamp[vid] !== stamp) {
             goalStamp[vid] = stamp;
@@ -2345,7 +2403,7 @@ function searchSingleRouteOnSkeleton(
           goalArriveDir[vid] = oppositeDir(att.outDir);
           goalExtraCost[vid] = extraCost;
           goalFace[vid] = face;
-          goalInterval[vid] = att.interval;
+          goalInterval[vid] = iv;
         }
       }
     }
@@ -2464,6 +2522,22 @@ function searchSingleRouteOnSkeleton(
     hState[idx] = sid;
   };
 
+  let forbidStraightRangePinch = false;
+  if (
+    !isPointEndpoint(req.from) &&
+    !isPointEndpoint(req.to) &&
+    req.from.authoredTrack === undefined &&
+    req.to.authoredTrack === undefined &&
+    req.from.portRange !== undefined &&
+    req.to.portRange !== undefined
+  ) {
+    const [fLo, fHi] = portRangeUsableSpan(req.from.portRange);
+    const [tLo, tHi] = portRangeUsableSpan(req.to.portRange);
+    if (Math.min(fHi, tHi) - Math.max(fLo, tLo) < 8) {
+      forbidStraightRangePinch = true;
+    }
+  }
+
   const initHost = needsLabel ? 0 : 1;
   for (let ci = 0; ci < startCandidates.length; ci += 1) {
     const cand = startCandidates[ci];
@@ -2557,7 +2631,11 @@ function searchSingleRouteOnSkeleton(
     // Check goal arrival (must have traversed at least 1 edge).
     if (curEdge >= 0 && goalStamp[curVert] === stamp) {
       const reqArr = goalArriveDir[curVert];
-      if ((reqArr < 0 || reqArr === curDir) && (!isSelfLoop || curBends >= 2)) {
+      if (
+        (reqArr < 0 || reqArr === curDir) &&
+        (!isSelfLoop || curBends >= 2) &&
+        (!forbidStraightRangePinch || curBends >= 1)
+      ) {
         const labelPenalty = needsLabel && curHost === 0 ? NO_LABEL_HOST_PENALTY : 0;
         const parSid = sc.stParent[curSid];
         const alreadyChargedAtTurn =

@@ -599,7 +599,7 @@ export function evaluateUnifiedQuality(
     }
     for (const side of ['from', 'to'] as const) {
       const ep = side === 'from' ? topo.from : topo.to;
-      if (isPointEndpoint(ep) || ep.authoredTrack !== undefined) {
+      if (isPointEndpoint(ep) || ep.authoredTrack !== undefined || ep.portRange !== undefined) {
         continue;
       }
       const pt = side === 'from' ? pts[0] : pts[pts.length - 1];

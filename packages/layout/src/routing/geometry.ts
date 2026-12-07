@@ -182,13 +182,16 @@ export function inside(value: number, start: number, length: number): boolean {
   return value > start + ROUTING_EPSILON && value < start + length - ROUTING_EPSILON;
 }
 
-/** Cross-axis coordinate of an entity endpoint: its authored track, else the face center. */
+/** Cross-axis coordinate of an entity endpoint: its authored track, port-range center, else face center. */
 export function endpointTrackCoordinate(
   entity: PositionProps,
   endpoint: EntityRouteEndpoint,
 ): number {
   if (endpoint.authoredTrack !== undefined) {
     return endpoint.authoredTrack;
+  }
+  if (endpoint.portRange !== undefined) {
+    return (endpoint.portRange[0] + endpoint.portRange[1]) / 2;
   }
   return endpoint.face === 'left' || endpoint.face === 'right'
     ? entity.y + entity.height / 2

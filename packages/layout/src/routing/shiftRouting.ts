@@ -1,8 +1,9 @@
 import type { LayoutManager } from '../LayoutManager.js';
-import { getPortDirection } from '../directionUtils.js';
+import { getPortDirection, isHorizontal } from '../directionUtils.js';
 import { addToSet } from '../setUtils.js';
 import type { Direction, LayoutConnection, LayoutEntity, NewConnection } from '../types.js';
 import { buildExternalTextEntities } from './externalTextGeometry.js';
+import { normalizePinRange } from './ports.js';
 import type { EndpointPins } from './routeConnections.js';
 import {
   absoluteConnectionPoints,
@@ -64,26 +65,53 @@ export function getShiftedConnection(
   const toTranslation: Point | undefined = to
     ? unchangedEntityTranslation(to, layoutManager.getEntityById(initial.to, false, false))
     : [0, 0];
-  const start =
-    fromPin ??
-    (fromTranslation
-      ? [initial.x + fromTranslation[0], initial.y + fromTranslation[1]]
-      : getAbsolutePortFromEntityAndConnection(
-          from,
-          initial.relativeFromPort,
-          true,
-          directions.startDirection,
-        ));
-  const end =
-    toPin ??
-    (toTranslation
-      ? [initialEnd[0] + toTranslation[0], initialEnd[1] + toTranslation[1]]
-      : getAbsolutePortFromEntityAndConnection(
-          to,
-          initial.relativeToPort,
-          true,
-          directions.endDirection,
-        ));
+  const resolveShiftEnd = (
+    pin: Point | undefined,
+    rangeArg: EndpointPins['fromRange'],
+    entity: LayoutEntity | undefined,
+    translation: Point | undefined,
+    initialPt: Point,
+    relativePort: RelativePortPosition | undefined,
+    direction: Direction,
+  ): Point | undefined => {
+    if (pin) {
+      if (entity && translation && rangeArg !== undefined) {
+        const range = normalizePinRange(pin, direction, rangeArg, entity);
+        const translated: Point = [initialPt[0] + translation[0], initialPt[1] + translation[1]];
+        const axis = isHorizontal(direction) ? 0 : 1;
+        if (
+          range &&
+          Math.abs(translated[axis] - pin[axis]) <= 1e-6 &&
+          translated[1 - axis] >= range[0] &&
+          translated[1 - axis] <= range[1]
+        ) {
+          return translated;
+        }
+      }
+      return pin;
+    }
+    return translation
+      ? [initialPt[0] + translation[0], initialPt[1] + translation[1]]
+      : getAbsolutePortFromEntityAndConnection(entity, relativePort, true, direction);
+  };
+  const start = resolveShiftEnd(
+    fromPin,
+    pins?.fromRange,
+    from,
+    fromTranslation,
+    [initial.x, initial.y],
+    initial.relativeFromPort,
+    directions.startDirection,
+  );
+  const end = resolveShiftEnd(
+    toPin,
+    pins?.toRange,
+    to,
+    toTranslation,
+    initialEnd,
+    initial.relativeToPort,
+    directions.endDirection,
+  );
   if (!start || !end) {
     return undefined;
   }

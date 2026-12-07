@@ -1,6 +1,6 @@
 import { axisStart, clamp, midpoint } from '../../rangeUtils.js';
-import type { Axis, Direction, XYPoint } from '../../types.js';
-import { isPointEndpoint } from '../contract.js';
+import type { Axis, AxisSpan, Direction, XYPoint } from '../../types.js';
+import { isPointEndpoint, portRangeInset, portRangeUsableSpan } from '../contract.js';
 import {
   axisPoint,
   faceCrossSpan,
@@ -524,7 +524,7 @@ function solveAxisPass(
             if (ep) {
               totalEndCount += 1;
               if (!isPointEndpoint(ep) && faceNormalAxis(ep.face) === axis) {
-                const sp = faceCrossSpan(scene.entities[ep.entityIndex], ep.face);
+                const sp = ep.portRange ?? faceCrossSpan(scene.entities[ep.entityIndex], ep.face);
                 if (sp[1] - sp[0] >= 360) {
                   wideEndCount += 1;
                 }
@@ -784,6 +784,29 @@ function computeVariableBounds(
         upper = Math.min(upper, mid);
       }
     };
+    const applyPortRange = (range: AxisSpan, iv?: readonly [number, number]): void => {
+      const [uLo, uHi] = portRangeUsableSpan(range);
+      let fLo = uLo;
+      let fHi = uHi;
+      if (iv) {
+        const iLen = iv[1] - iv[0];
+        const iInset = Math.min(2, iLen * 0.1);
+        const ivLo = Math.max(uLo, iv[0] + iInset);
+        const ivHi = Math.min(uHi, iv[1] - iInset);
+        if (ivLo <= ivHi) {
+          fLo = ivLo;
+          fHi = ivHi;
+        }
+      }
+      if (fLo <= fHi) {
+        lower = Math.max(lower, fLo);
+        upper = Math.min(upper, fHi);
+      } else {
+        const mid = (range[0] + range[1]) * 0.5;
+        lower = Math.max(lower, mid);
+        upper = Math.min(upper, mid);
+      }
+    };
     if (r.isFromTerminal) {
       const pin = checkTerminalPin(topo.from);
       if (pin !== undefined) {
@@ -791,10 +814,14 @@ function computeVariableBounds(
         upper = Math.min(upper, pin);
         pinned = true;
       } else if (!isPointEndpoint(topo.from)) {
-        applyFaceInterval(
-          faceCrossSpan(scene.entities[topo.from.entityIndex], topo.from.face),
-          r.fromInterval,
-        );
+        if (topo.from.portRange) {
+          applyPortRange(topo.from.portRange, r.fromInterval);
+        } else {
+          applyFaceInterval(
+            faceCrossSpan(scene.entities[topo.from.entityIndex], topo.from.face),
+            r.fromInterval,
+          );
+        }
       }
     }
     if (r.isToTerminal) {
@@ -804,10 +831,14 @@ function computeVariableBounds(
         upper = Math.min(upper, pin);
         pinned = true;
       } else if (!isPointEndpoint(topo.to)) {
-        applyFaceInterval(
-          faceCrossSpan(scene.entities[topo.to.entityIndex], topo.to.face),
-          r.toInterval,
-        );
+        if (topo.to.portRange) {
+          applyPortRange(topo.to.portRange, r.toInterval);
+        } else {
+          applyFaceInterval(
+            faceCrossSpan(scene.entities[topo.to.entityIndex], topo.to.face),
+            r.toInterval,
+          );
+        }
       }
     }
 
@@ -1084,7 +1115,7 @@ function addFaceSymmetrySprings(
 
   const byFace = new Map<
     string,
-    { entityIndex: number; face: Direction; items: Map<number, FacePortItem> }
+    { entityIndex: number; face: Direction; bandSpan?: AxisSpan; items: Map<number, FacePortItem> }
   >();
 
   for (const run of plan.runs) {
@@ -1106,15 +1137,18 @@ function addFaceSymmetrySprings(
       if (isPointEndpoint(ep) || faceNormalAxis(ep.face) !== axis) {
         return;
       }
-      const key = `${ep.entityIndex}:${ep.face}`;
+      const bandSpan = ep.authoredTrack === undefined ? ep.portRange : undefined;
+      const key = bandSpan
+        ? `${ep.entityIndex}:${ep.face}:pr:${bandSpan[0].toFixed(1)}:${bandSpan[1].toFixed(1)}`
+        : `${ep.entityIndex}:${ep.face}`;
       let entry = byFace.get(key);
       if (!entry) {
-        entry = { entityIndex: ep.entityIndex, face: ep.face, items: new Map() };
+        entry = { entityIndex: ep.entityIndex, face: ep.face, bandSpan, items: new Map() };
         byFace.set(key, entry);
       }
       let partnerFaceLen = Infinity;
       if (!isPointEndpoint(opp)) {
-        const oppSpan = faceCrossSpan(scene.entities[opp.entityIndex], opp.face);
+        const oppSpan = opp.portRange ?? faceCrossSpan(scene.entities[opp.entityIndex], opp.face);
         partnerFaceLen = oppSpan[1] - oppSpan[0];
       }
       if (!entry.items.has(localVar)) {
@@ -1138,21 +1172,44 @@ function addFaceSymmetrySprings(
     }
   }
 
+  // Include any pinned/adopted attachments on the same face whose track sits inside an active
+  // `portRange` band so newly added lines in that band separate cleanly from saved pins.
+  for (const entry of byFace.values()) {
+    if (!entry.bandSpan) {
+      continue;
+    }
+    const faceEntry = byFace.get(`${entry.entityIndex}:${entry.face}`);
+    if (!faceEntry) {
+      continue;
+    }
+    const [bLo, bHi] = entry.bandSpan;
+    for (const item of faceEntry.items.values()) {
+      if (
+        item.pinned &&
+        !entry.items.has(item.localVar) &&
+        item.track >= bLo - 1 &&
+        item.track <= bHi + 1
+      ) {
+        entry.items.set(item.localVar, item);
+      }
+    }
+  }
+
   // Pass-through spine alignment (Gestalt good continuation): when a non-container leaf entity
   // has a single unpinned port on opposing faces (`up` + `down`, or `left` + `right`), align them
   // onto the same axis so incoming and outgoing spines stay collinear through the shape.
   const singlePortByEntityFace = new Map<string, FacePortItem>();
 
-  for (const { entityIndex, face, items } of byFace.values()) {
+  for (const { entityIndex, face, bandSpan, items } of byFace.values()) {
     const entity = scene.entities[entityIndex];
-    const span = faceCrossSpan(entity, face);
+    const span = bandSpan ?? faceCrossSpan(entity, face);
     const faceLen = span[1] - span[0];
     const halfFace = Math.max(12, faceLen * 0.5);
     // Normalize face spring stiffness by Weber-scaled 1 / halfFace^1.8 so a very wide banner
     // or container (e.g. 1240px) yields cleanly to keep smaller child shapes (e.g. 120-160px) centered.
     const faceScale = clamp((55 / Math.max(25, halfFace)) ** 1.8, 0.015, 4.0);
     const center = midpoint(span);
-    const inset = Math.min(PORT_EDGE_INSET_PX, faceLen * 0.25);
+    const inset = bandSpan ? portRangeInset(span) : Math.min(PORT_EDGE_INSET_PX, faceLen * 0.25);
     const usable = Math.max(0, faceLen - inset * 2);
 
     const ordered = [...items.values()].sort((a, b) => {
@@ -1171,9 +1228,10 @@ function addFaceSymmetrySprings(
     if (k === 1) {
       const item = ordered[0];
       if (!item.pinned) {
-        const isLargeContainer = entity.isContainer === true && faceLen >= LARGE_CONTAINER_FACE_PX;
+        const isLargeContainer =
+          !bandSpan && entity.isContainer === true && faceLen >= LARGE_CONTAINER_FACE_PX;
         const singleYieldsToNarrowChild =
-          faceLen >= 360 && item.isStraight && item.partnerFaceLen <= faceLen * 0.45;
+          !bandSpan && faceLen >= 360 && item.isStraight && item.partnerFaceLen <= faceLen * 0.45;
         // Keep single-port faces on large containers cleanly centered (floor 0.08) unless the
         // single port is a straight drop into a much narrower child box.
         const singleScale = singleYieldsToNarrowChild ? faceScale : Math.max(0.08, faceScale);
@@ -1182,7 +1240,7 @@ function addFaceSymmetrySprings(
           target: center,
           weight: baseW * singleScale,
         });
-        if (entity.isContainer !== true) {
+        if (!bandSpan && entity.isContainer !== true) {
           singlePortByEntityFace.set(`${entityIndex}:${face}`, item);
         }
       }
@@ -1191,8 +1249,9 @@ function addFaceSymmetrySprings(
 
     // Multi-port face: cap slot pitch on very wide faces so e.g. a 2-port 1240px container
     // keeps its ports neatly clustered near center instead of flinging them 600px apart.
-    const isWideFace = faceLen >= 360;
-    const isLargeContainer = entity.isContainer === true && faceLen >= LARGE_CONTAINER_FACE_PX;
+    const isWideFace = !bandSpan && faceLen >= 360;
+    const isLargeContainer =
+      !bandSpan && entity.isContainer === true && faceLen >= LARGE_CONTAINER_FACE_PX;
     const idealGap = Math.min(IDEAL_PORT_GAP_PX, usable / Math.max(1, k - 1));
     const maxSlotPitch = isLargeContainer ? 48 : isWideFace ? 110 : faceLen;
     const slotSpacing = Math.min(maxSlotPitch, faceLen / k, Math.max(idealGap, usable / k));
@@ -1201,7 +1260,7 @@ function addFaceSymmetrySprings(
     // Straight drops from a very wide banner/container into much narrower child boxes (or wide
     // spanning banners >= 400px with 4+ column-aligned ports) should stay centered in their own
     // child boxes / corridors rather than being dragged sideways by a uniform banner slot grid.
-    const isSpanningBanner = faceLen >= 400 && k >= 4;
+    const isSpanningBanner = !bandSpan && faceLen >= 400 && k >= 4;
     const yieldsToChild = (item: FacePortItem): boolean =>
       isSpanningBanner || (isWideFace && item.isStraight && item.partnerFaceLen <= faceLen * 0.45);
 

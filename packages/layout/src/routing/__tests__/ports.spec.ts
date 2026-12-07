@@ -71,8 +71,20 @@ function pins(entities: LayoutEntity[], connection: NewConnection) {
   return resolvePortPins(layout(entities), connection);
 }
 
+/** Just `{ from, to }` without range fields, for tests focused on wall/mid-row selection. */
+function pinPoints(entities: LayoutEntity[], connection: NewConnection) {
+  const resolved = resolvePortPins(layout(entities), connection);
+  if (!resolved) {
+    return undefined;
+  }
+  return {
+    ...(resolved.from ? { from: resolved.from } : {}),
+    ...(resolved.to ? { to: resolved.to } : {}),
+  };
+}
+
 describe('resolvePortPins', () => {
-  it('pins a named port at its mid-row on the facing wall, without rounding', () => {
+  it('pins a named port at its mid-row on the facing wall with its row band, without rounding', () => {
     const entities = tables({
       users: {
         x: 35.25,
@@ -81,7 +93,12 @@ describe('resolvePortPins', () => {
         ports: rows({ id: [30, 20], team_id: [50.25, 30.5] }),
       },
     });
-    expect(pins(entities, membership())).toEqual({ from: [155.75, 100.625], to: [400, 110] });
+    expect(pins(entities, membership())).toEqual({
+      from: [155.75, 100.625],
+      fromRange: [85.375, 115.875],
+      to: [400, 110],
+      toRange: [100, 120],
+    });
   });
 
   it("reads the named row from the entity's current ports, not the stored height", () => {
@@ -89,19 +106,20 @@ describe('resolvePortPins', () => {
       users: { width: 200, height: 220, ports: rows({ team_id: [45, 40], id: [85, 30] }) },
     });
     expect(pins(entities, membership())?.from).toEqual([210, 85]);
+    expect(pins(entities, membership())?.fromRange).toEqual([65, 105]);
   });
 
   it('keeps stored walls within the crossover margin and faces the other entity once clear', () => {
-    expect(pins(tables({ users: { x: 600 } }), membership())).toEqual({
+    expect(pinPoints(tables({ users: { x: 600 } }), membership())).toEqual({
       from: [720, 85],
       to: [400, 110],
     });
-    expect(pins(tables({ users: { x: 601 } }), membership())).toEqual({
+    expect(pinPoints(tables({ users: { x: 601 } }), membership())).toEqual({
       from: [601, 85],
       to: [560, 110],
     });
     expect(
-      pins(tables(), membership({ relativeFromPort: [0, 0.65], relativeToPort: [1, 0.4] })),
+      pinPoints(tables(), membership({ relativeFromPort: [0, 0.65], relativeToPort: [1, 0.4] })),
     ).toEqual({ from: [130, 85], to: [400, 110] });
   });
 
@@ -111,7 +129,7 @@ describe('resolvePortPins', () => {
     [0, 1],
   ])('corrects each wall independently when the stored walls are %s and %s', (fromX, toX) => {
     const connection = membership({ relativeFromPort: [fromX, 0.65], relativeToPort: [toX, 0.4] });
-    expect(pins(tables(), connection)).toEqual({ from: [130, 85], to: [400, 110] });
+    expect(pinPoints(tables(), connection)).toEqual({ from: [130, 85], to: [400, 110] });
   });
 
   it('keeps stored walls on ports that disallow crossover, even once clear', () => {
@@ -122,12 +140,12 @@ describe('resolvePortPins', () => {
       };
     });
     expect(
-      pins(locked, membership({ relativeFromPort: [0, 0.65], relativeToPort: [1, 0.4] })),
+      pinPoints(locked, membership({ relativeFromPort: [0, 0.65], relativeToPort: [1, 0.4] })),
     ).toEqual({ from: [10, 85], to: [560, 110] });
   });
 
   it('keeps stored walls while the entities overlap horizontally', () => {
-    expect(pins(tables({ teams: { x: -50, y: 420 } }), membership())).toEqual({
+    expect(pinPoints(tables({ teams: { x: -50, y: 420 } }), membership())).toEqual({
       from: [130, 85],
       to: [-50, 460],
     });
@@ -147,11 +165,16 @@ describe('resolvePortPins', () => {
     });
   });
 
-  it('attaches an unnamed end at the header mid-row when new, else at its stored height', () => {
+  it('attaches an unnamed end at the header mid-row with header range when new, else exact at its stored height', () => {
     const tableLevel = membership({ fromPortId: undefined, toPortId: undefined });
     expect(
       pins(tables(), { ...tableLevel, relativeFromPort: undefined, relativeToPort: undefined }),
-    ).toEqual({ from: [130, 35], to: [400, 85] });
+    ).toEqual({
+      from: [130, 35],
+      fromRange: [20, 50],
+      to: [400, 85],
+      toRange: [70, 100],
+    });
     expect(pins(tables(), { ...tableLevel, relativeToPort: [0, 0.75] })).toEqual({
       from: [130, 85],
       to: [400, 145],
@@ -177,15 +200,17 @@ describe('resolvePortPins', () => {
       relativeToPort: undefined,
     });
     expect(
-      pins(tables(), { ...tableLevel, authoredFromFace: 'down', authoredToFace: 'up' }),
+      pinPoints(tables(), { ...tableLevel, authoredFromFace: 'down', authoredToFace: 'up' }),
     ).toBeUndefined();
-    expect(pins(tables(), { ...tableLevel, authoredToFace: 'up' })).toEqual({ from: [130, 35] });
+    expect(pinPoints(tables(), { ...tableLevel, authoredToFace: 'up' })).toEqual({
+      from: [130, 35],
+    });
     expect(
-      pins(tables(), { ...tableLevel, authoredFromFace: 'left', authoredToFace: 'right' }),
+      pinPoints(tables(), { ...tableLevel, authoredFromFace: 'left', authoredToFace: 'right' }),
     ).toEqual({ from: [10, 35], to: [560, 85] });
-    expect(pins(tables(), membership({ authoredFromFace: 'up', authoredToFace: 'right' }))).toEqual(
-      { from: [130, 85], to: [400, 110] },
-    );
+    expect(
+      pinPoints(tables(), membership({ authoredFromFace: 'up', authoredToFace: 'right' })),
+    ).toEqual({ from: [130, 85], to: [400, 110] });
   });
 
   it.each([
@@ -202,24 +227,24 @@ describe('resolvePortPins', () => {
         [freeX - 70, 0],
       ],
     });
-    expect(pins(tables(), loose)).toEqual({ from });
+    expect(pinPoints(tables(), loose)).toEqual({ from });
   });
 
   it('pins only bound ends on entities that declare ports', () => {
-    expect(pins(tables(), membership({ to: '' }))).toEqual({ from: [130, 85] });
-    expect(pins(tables({ teams: { ports: undefined } }), membership())).toEqual({
+    expect(pinPoints(tables(), membership({ to: '' }))).toEqual({ from: [130, 85] });
+    expect(pinPoints(tables({ teams: { ports: undefined } }), membership())).toEqual({
       from: [130, 85],
     });
     expect(
-      pins(tables({ users: { ports: undefined }, teams: { ports: undefined } }), membership()),
+      pinPoints(tables({ users: { ports: undefined }, teams: { ports: undefined } }), membership()),
     ).toBeUndefined();
   });
 
   it('keeps the distinct rows of a self-relationship on one wall', () => {
     const self = membership({ to: 'users', relativeToPort: [1, 0.4] });
-    expect(pins(tables(), self)).toEqual({ from: [130, 85], to: [130, 60] });
+    expect(pinPoints(tables(), self)).toEqual({ from: [130, 85], to: [130, 60] });
     expect(
-      pins(tables(), { ...self, relativeFromPort: undefined, relativeToPort: undefined }),
+      pinPoints(tables(), { ...self, relativeFromPort: undefined, relativeToPort: undefined }),
     ).toEqual({ from: [130, 85], to: [130, 60] });
   });
 
@@ -256,7 +281,7 @@ describe('resolvePortPins', () => {
 });
 
 describe('routeConnections with ports', () => {
-  it('spreads unnamed ends on a shared wall and keeps parallel pairs in the same order', () => {
+  it('spreads unnamed table-level ends strictly inside the header band and keeps parallel pairs ordered', () => {
     const [users, teams] = tables();
     const manager = layout([users, teams, { ...teams, id: 'audit', y: 260 }]);
     routeConnections({
@@ -272,10 +297,25 @@ describe('routeConnections with ports', () => {
     const buyer = path('buyer');
     const seller = path('seller');
     const audit = path('auditLog');
-    expect(buyer[0][1]).toBeLessThan(seller[0][1]);
-    expect(seller[0][1]).toBeLessThan(audit[0][1]);
-    expect(buyer.at(-1)![1]).toBeLessThan(seller.at(-1)![1]);
-    expect(audit.at(-1)).toEqual([400, 275]); // the only attachment on this wall uses the header
+    // All three unnamed attachments stay strictly inside `users`'s header [20, 50] (never on field rows!).
+    for (const p of [seller[0], buyer[0], audit[0]]) {
+      expect(p[0]).toBe(130);
+      expect(p[1]).toBeGreaterThanOrEqual(20);
+      expect(p[1]).toBeLessThanOrEqual(50);
+    }
+    // Parallel pair (`seller`, `buyer`) stays separated in identical order on both walls and above `auditLog`.
+    expect(Math.abs(seller[0][1] - buyer[0][1])).toBeGreaterThanOrEqual(8);
+    expect(Math.sign(seller[0][1] - buyer[0][1])).toBe(
+      Math.sign(seller.at(-1)![1] - buyer.at(-1)![1]),
+    );
+    expect(Math.max(seller[0][1], buyer[0][1])).toBeLessThan(audit[0][1]);
+    // Both `teams` ends stay inside `teams`'s header [70, 100].
+    for (const p of [seller.at(-1)!, buyer.at(-1)!]) {
+      expect(p[0]).toBe(400);
+      expect(p[1]).toBeGreaterThanOrEqual(70);
+      expect(p[1]).toBeLessThanOrEqual(100);
+    }
+    expect(audit.at(-1)).toEqual([400, 275]); // the only attachment on this wall uses exact header mid
   });
 
   it.each([false, true])(
@@ -612,7 +652,7 @@ describe('ERD multi-table named-port routing sanity', () => {
     { label: 'fast (repair: false)', repair: false as const },
     { label: 'commit (COMMIT_REPAIR)', repair: COMMIT_REPAIR },
   ])(
-    'routes a 5-table ERD with shared PK fan-in, cross-column routing, and distinct-row self-loop ($label)',
+    'routes a 5-table ERD spreading multi-FK rows inside their row bands and keeping solo rows centered ($label)',
     ({ repair }) => {
       const { entities, connections } = erdSchema();
       const layoutManager = layout(entities);
@@ -631,9 +671,21 @@ describe('ERD multi-table named-port routing sanity', () => {
 
         expect(pts.length).toBeGreaterThanOrEqual(2);
         expectOrthogonal(pts);
-        // Exact row/header pins preserved on both ends.
-        expect(pts[0]).toEqual(expectedPins.from);
-        expect(pts.at(-1)).toEqual(expectedPins.to);
+        // Every endpoint lands on its resolved wall and within its port band (or exact pin if solo).
+        expect(pts[0][0]).toBe(expectedPins.from![0]);
+        expect(pts.at(-1)![0]).toBe(expectedPins.to![0]);
+        if (expectedPins.fromRange) {
+          expect(pts[0][1]).toBeGreaterThanOrEqual(expectedPins.fromRange[0]);
+          expect(pts[0][1]).toBeLessThanOrEqual(expectedPins.fromRange[1]);
+        } else {
+          expect(pts[0]).toEqual(expectedPins.from);
+        }
+        if (expectedPins.toRange) {
+          expect(pts.at(-1)![1]).toBeGreaterThanOrEqual(expectedPins.toRange[0]);
+          expect(pts.at(-1)![1]).toBeLessThanOrEqual(expectedPins.toRange[1]);
+        } else {
+          expect(pts.at(-1)).toEqual(expectedPins.to);
+        }
 
         // No segment may pierce any table body.
         for (let i = 0; i + 1 < pts.length; i += 1) {
@@ -643,14 +695,147 @@ describe('ERD multi-table named-port routing sanity', () => {
         }
       }
 
-      // Distinct-row self-relationship loops cleanly outside `tasks`'s right wall (x > 930).
+      // 3-way FK fan-in to `orgs.id` ([90, 120]) spreads to 3 distinct non-merged tracks inside the row!
+      const orgsIdYs = ['users_org', 'projects_org', 'tasks_org']
+        .map((id) => absoluteConnectionPoints(layoutManager.getConnectionById(id)!).at(-1)![1])
+        .sort((a, b) => a - b);
+      expect(orgsIdYs[1] - orgsIdYs[0]).toBeGreaterThanOrEqual(8);
+      expect(orgsIdYs[2] - orgsIdYs[1]).toBeGreaterThanOrEqual(8);
+
+      // Distinct-row self-relationship loops cleanly outside `tasks`'s right wall (x > 930),
+      // keeping solo `tasks.parent_id` centered at 205 and spreading cleanly against `comments_task` on `tasks.id` ([70, 100]).
       const selfPts = absoluteConnectionPoints(layoutManager.getConnectionById('tasks_parent')!);
+      const commentsTaskPts = absoluteConnectionPoints(
+        layoutManager.getConnectionById('comments_task')!,
+      );
       expect(selfPts.length).toBeGreaterThanOrEqual(4);
       expect(selfPts[0]).toEqual([930, 205]);
-      expect(selfPts.at(-1)).toEqual([930, 85]);
+      expect(selfPts.at(-1)![0]).toBe(930);
+      expect(selfPts.at(-1)![1]).toBeGreaterThanOrEqual(70);
+      expect(selfPts.at(-1)![1]).toBeLessThanOrEqual(100);
+      expect(Math.abs(selfPts.at(-1)![1] - commentsTaskPts.at(-1)![1])).toBeGreaterThanOrEqual(8);
       expect(selfPts.some(([x]) => x > 930)).toBe(true);
     },
   );
+
+  it('merges shared row pins to exact mid-row when groupedPinnedPorts is explicitly true', () => {
+    const { entities, connections } = erdSchema();
+    const layoutManager = layout(entities);
+    const { fallbacks } = routeConnections({
+      layoutManager,
+      repair: COMMIT_REPAIR,
+      groupedPinnedPorts: true,
+      connectionsToRoute: connections,
+    });
+    expect(fallbacks).toEqual(new Set());
+    for (const id of ['users_org', 'projects_org', 'tasks_org']) {
+      const pts = absoluteConnectionPoints(layoutManager.getConnectionById(id)!);
+      expect(pts.at(-1)).toEqual([240, 105]);
+    }
+  });
+
+  it('collapses overcrowded port bands to mid while spreading comfortably-sized bands in the same batch', () => {
+    const hub: LayoutEntity = {
+      id: 'hub',
+      x: 40,
+      y: 40,
+      width: 180,
+      height: 150,
+      ports: [
+        { id: HEADER_PORT_ID, y: 0, height: 40, allowCrossover: true },
+        { id: 'id', y: 40, height: 36, allowCrossover: true }, // usable 28px => max 4 lines at 8px
+        { id: 'owner_id', y: 76, height: 36, allowCrossover: true },
+      ],
+    };
+    const targets: LayoutEntity[] = Array.from({ length: 6 }, (_, i) => ({
+      id: `t${i}`,
+      x: 380,
+      y: 20 + i * 90,
+      width: 160,
+      height: 72,
+      ports: [
+        { id: HEADER_PORT_ID, y: 0, height: 36, allowCrossover: true },
+        { id: 'hub_id', y: 36, height: 36, allowCrossover: true },
+      ],
+    }));
+    const conns: NewConnection[] = [
+      // 6 FKs into hub.id (overflows 36px row => collapses all 6 to exact mid y = 40 + 40 + 18 = 98)
+      ...targets.map((t, i) => ({
+        id: `crowd-${i}`,
+        from: 'hub',
+        to: t.id,
+        fromPortId: 'id',
+        toPortId: 'hub_id',
+      })),
+      // 2 FKs into hub.owner_id (fits cleanly => spreads inside [116, 152] around y = 134)
+      { id: 'pair-0', from: 'hub', to: 't2', fromPortId: 'owner_id', toPortId: 'header' },
+      { id: 'pair-1', from: 'hub', to: 't4', fromPortId: 'owner_id', toPortId: 'header' },
+    ];
+    const layoutManager = layout([hub, ...targets]);
+    const { fallbacks } = routeConnections({
+      layoutManager,
+      repair: COMMIT_REPAIR,
+      connectionsToRoute: conns,
+    });
+    expect(fallbacks).toEqual(new Set());
+    for (let i = 0; i < 6; i += 1) {
+      const pts = absoluteConnectionPoints(layoutManager.getConnectionById(`crowd-${i}`)!);
+      expect(pts[0]).toEqual([220, 98]);
+    }
+    const pairYs = ['pair-0', 'pair-1']
+      .map((id) => absoluteConnectionPoints(layoutManager.getConnectionById(id)!)[0][1])
+      .sort((a, b) => a - b);
+    expect(pairYs[0]).toBeGreaterThanOrEqual(116);
+    expect(pairYs[1]).toBeLessThanOrEqual(152);
+    expect(pairYs[1] - pairYs[0]).toBeGreaterThanOrEqual(10);
+  });
+
+  it('supports explicit EndpointPins range tuples and symmetric numeric buffers, respecting groupedPinnedPorts', () => {
+    const a: LayoutEntity = { id: 'a', x: 0, y: 0, width: 120, height: 140 };
+    const b: LayoutEntity = { id: 'b', x: 320, y: 0, width: 120, height: 140 };
+    const requests = ['c1', 'c2'].map((id) => ({
+      connection: { id, from: 'a', to: 'b' },
+      endpointPins: {
+        from: [120, 60] as [number, number],
+        fromRange: [40, 80] as readonly [number, number],
+        to: [320, 90] as [number, number],
+        toRange: 18,
+      },
+    }));
+
+    // Unmerged: spreads both ends inside [40, 80] and [72, 108] with >= 10px separation.
+    const spreadMgr = layout([a, b]);
+    expect(
+      routeConnections({ layoutManager: spreadMgr, repair: false, connectionsToRoute: requests })
+        .fallbacks,
+    ).toEqual(new Set());
+    const p1 = absoluteConnectionPoints(spreadMgr.getConnectionById('c1')!);
+    const p2 = absoluteConnectionPoints(spreadMgr.getConnectionById('c2')!);
+    expect(Math.abs(p1[0][1] - p2[0][1])).toBeGreaterThanOrEqual(10);
+    expect(Math.abs(p1.at(-1)![1] - p2.at(-1)![1])).toBeGreaterThanOrEqual(10);
+    for (const p of [p1, p2]) {
+      expect(p[0][1]).toBeGreaterThanOrEqual(40);
+      expect(p[0][1]).toBeLessThanOrEqual(80);
+      expect(p.at(-1)![1]).toBeGreaterThanOrEqual(72);
+      expect(p.at(-1)![1]).toBeLessThanOrEqual(108);
+    }
+
+    // Explicit port merge: collapses both ends back to exact [120, 60] and [320, 90].
+    const mergedMgr = layout([a, b]);
+    expect(
+      routeConnections({
+        layoutManager: mergedMgr,
+        repair: false,
+        groupedPinnedPorts: true,
+        connectionsToRoute: requests,
+      }).fallbacks,
+    ).toEqual(new Set());
+    for (const id of ['c1', 'c2']) {
+      const pts = absoluteConnectionPoints(mergedMgr.getConnectionById(id)!);
+      expect(pts[0]).toEqual([120, 60]);
+      expect(pts.at(-1)).toEqual([320, 90]);
+    }
+  });
 
   it('flips port walls cleanly on live table drag across crossover while preserving fractional mid-rows', () => {
     const entities: LayoutEntity[] = [

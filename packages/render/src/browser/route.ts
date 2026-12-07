@@ -208,8 +208,8 @@ function authoredPortRequest(
   const resolved = resolvePortPins(manager, connection);
   const endpointPins: EndpointPins = {
     ...resolved,
-    ...(pinnedFrom ? { from: pinnedFrom } : {}),
-    ...(pinnedTo ? { to: pinnedTo } : {}),
+    ...(pinnedFrom ? { from: pinnedFrom, fromRange: undefined } : {}),
+    ...(pinnedTo ? { to: pinnedTo, toRange: undefined } : {}),
   };
 
   return { connection, endpointPins };
