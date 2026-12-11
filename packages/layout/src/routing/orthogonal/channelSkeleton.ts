@@ -645,21 +645,40 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
     const seenFaceKey = new Set<string>();
     const requestedPoints = new Map<number, XYPoint>();
 
-    // Count active connections per face BEFORE registering rays so single-port leaf faces never
-    // chase awkward corner-to-corner straight lines while multi-port faces keep symmetric rays.
+    // Count ALL connections (including adopted incumbents) per face BEFORE registering rays so
+    // single-port leaf faces never chase awkward corner-to-corner straight lines while multi-port
+    // faces (and incremental additions onto occupied faces) keep symmetric crossing-free rays.
     const faceDegree = new Map<string, number>();
+    const adoptedTracksByFace = new Map<string, number[]>();
     for (let i = 0; i < requests.length; i += 1) {
       const req = requests[i];
-      if (req.adoptedPoints) {
-        continue;
-      }
       if (!isPointEndpoint(req.from)) {
         const k = `${req.from.entityIndex}:${req.from.face}`;
         faceDegree.set(k, (faceDegree.get(k) ?? 0) + 1);
+        if (req.adoptedPoints && req.adoptedPoints.length >= 2) {
+          const p0 = req.adoptedPoints[0];
+          const tr = faceNormalAxis(req.from.face) === 'x' ? p0[1] : p0[0];
+          const list = adoptedTracksByFace.get(k);
+          if (list) {
+            list.push(tr);
+          } else {
+            adoptedTracksByFace.set(k, [tr]);
+          }
+        }
       }
       if (!isPointEndpoint(req.to)) {
         const k = `${req.to.entityIndex}:${req.to.face}`;
         faceDegree.set(k, (faceDegree.get(k) ?? 0) + 1);
+        if (req.adoptedPoints && req.adoptedPoints.length >= 2) {
+          const pN = req.adoptedPoints[req.adoptedPoints.length - 1];
+          const tr = faceNormalAxis(req.to.face) === 'x' ? pN[1] : pN[0];
+          const list = adoptedTracksByFace.get(k);
+          if (list) {
+            list.push(tr);
+          } else {
+            adoptedTracksByFace.set(k, [tr]);
+          }
+        }
       }
     }
 
@@ -851,6 +870,39 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
           const inset = Math.min(28, ivLen * 0.22);
           addRay(effSpan[0] + inset, effSpan, false);
           addRay(effSpan[1] - inset, effSpan, false);
+        } else if (entity.isContainer !== true && deg >= 2 && ivLen >= 260) {
+          const offset = Math.min(ivLen * 0.28, 96);
+          const loRay = Math.max(effSpan[0] + 8, fCenter - offset);
+          const hiRay = Math.min(effSpan[1] - 8, fCenter + offset);
+          if (loRay < fCenter - 8) {
+            const devLo = Math.abs(loRay - fCenter) / fHalf;
+            addRay(loRay, effSpan, false, devLo * devLo * 28);
+          }
+          if (hiRay > fCenter + 8) {
+            const devHi = Math.abs(hiRay - fCenter) / fHalf;
+            addRay(hiRay, effSpan, false, devHi * devHi * 28);
+          }
+        }
+        const adoptedOnFace = adoptedTracksByFace.get(`${entityIndex}:${face}`);
+        if (adoptedOnFace && adoptedOnFace.length > 0 && ivLen >= 24) {
+          const sortedAdopted = [...adoptedOnFace]
+            .filter((t) => t > effSpan[0] + 4 && t < effSpan[1] - 4)
+            .sort((a, b) => a - b);
+          if (sortedAdopted.length > 0) {
+            const cuts = [effSpan[0], ...sortedAdopted, effSpan[1]];
+            for (let ci = 0; ci + 1 < cuts.length; ci += 1) {
+              const gapLo = cuts[ci];
+              const gapHi = cuts[ci + 1];
+              if (gapHi - gapLo < 16) {
+                continue;
+              }
+              const gapMid = (gapLo + gapHi) * 0.5;
+              if (Math.abs(gapMid - fCenter) > 4) {
+                const devGap = Math.abs(gapMid - fCenter) / fHalf;
+                addRay(gapMid, effSpan, false, devGap * devGap * 28);
+              }
+            }
+          }
         }
       }
     };
