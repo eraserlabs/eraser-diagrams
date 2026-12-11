@@ -1111,6 +1111,7 @@ function addFaceSymmetrySprings(
     readonly isStraight: boolean;
     readonly pinned: boolean;
     readonly partnerFaceLen: number;
+    readonly partnerCenter?: number;
   }
 
   const byFace = new Map<
@@ -1147,9 +1148,11 @@ function addFaceSymmetrySprings(
         byFace.set(key, entry);
       }
       let partnerFaceLen = Infinity;
+      let partnerCenter: number | undefined;
       if (!isPointEndpoint(opp)) {
         const oppSpan = opp.portRange ?? faceCrossSpan(scene.entities[opp.entityIndex], opp.face);
         partnerFaceLen = oppSpan[1] - oppSpan[0];
+        partnerCenter = midpoint(oppSpan);
       }
       if (!entry.items.has(localVar)) {
         entry.items.set(localVar, {
@@ -1160,6 +1163,7 @@ function addFaceSymmetrySprings(
           isStraight,
           pinned: variables[localVar].pinned === true,
           partnerFaceLen,
+          partnerCenter,
         });
       }
     };
@@ -1320,14 +1324,49 @@ function addFaceSymmetrySprings(
     }
   }
 
-  // Pair opposing single-port faces on each non-container leaf entity into a collinear spine.
+  // Pair opposing single-port faces on each non-container leaf entity into a collinear spine,
+  // provided both ends can align without pulling a centerable straight connection off-center
+  // toward an off-center child whose feasible range excludes the entity's center.
   const [faceA, faceB]: [Direction, Direction] = axis === 'x' ? ['left', 'right'] : ['up', 'down'];
   for (let ei = 0; ei < scene.entities.length; ei += 1) {
     const a = singlePortByEntityFace.get(`${ei}:${faceA}`);
     const b = singlePortByEntityFace.get(`${ei}:${faceB}`);
-    if (a && b && a.localVar !== b.localVar) {
-      alignments.push({ a: a.localVar, b: b.localVar, weight: 10.0 });
+    if (!a || !b || a.localVar === b.localVar) {
+      continue;
     }
+    const varA = variables[a.localVar];
+    const varB = variables[b.localVar];
+    if (Math.min(varA.upper, varB.upper) < Math.max(varA.lower, varB.lower) - 1) {
+      continue;
+    }
+    const entity = scene.entities[ei];
+    const span = faceCrossSpan(entity, faceA);
+    const faceLen = span[1] - span[0];
+    const halfFace = Math.max(12, faceLen * 0.5);
+    const center = midpoint(span);
+    const aCanCenter = center >= varA.lower - 1 && center <= varA.upper + 1;
+    const bCanCenter = center >= varB.lower - 1 && center <= varB.upper + 1;
+    if (aCanCenter !== bCanCenter) {
+      continue;
+    }
+    if (
+      a.isStraight &&
+      b.isStraight &&
+      a.partnerCenter !== undefined &&
+      b.partnerCenter !== undefined
+    ) {
+      const aOff = Math.abs(a.partnerCenter - center);
+      const bOff = Math.abs(b.partnerCenter - center);
+      if (Math.min(aOff, bOff) <= 12 && Math.max(aOff, bOff) > Math.max(24, faceLen * 0.12)) {
+        continue;
+      }
+    }
+    const faceScale = clamp((55 / Math.max(25, halfFace)) ** 1.8, 0.015, 4.0);
+    alignments.push({
+      a: a.localVar,
+      b: b.localVar,
+      weight: 10.0 * clamp(faceScale, 0.25, 1.0),
+    });
   }
 }
 

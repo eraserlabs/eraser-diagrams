@@ -770,6 +770,67 @@ describe('orthogonal channel-skeleton routing', () => {
       expect(res.routes[0].length).toBe(4);
     }
   });
+
+  it('keeps a centered straight spine between wide stacked nodes centered despite an off-center child below', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'top', x: 40, y: 40, width: 400, height: 80 },
+      { id: 'middle', x: 40, y: 220, width: 400, height: 80 },
+      { id: 'bottomRight', x: 250, y: 400, width: 190, height: 80 },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'up' },
+        to: { entityIndex: 0, face: 'down' },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 1, face: 'down' },
+        to: { entityIndex: 2, face: 'up' },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(res.routes[0]).toHaveLength(2);
+      expect(res.routes[1]).toHaveLength(2);
+      // top <-> middle stays dead center at x = 240 instead of being pulled toward bottomRight.
+      expect(Math.abs(res.routes[0][0].x - 240)).toBeLessThanOrEqual(1);
+      // middle <-> bottomRight stays near bottomRight's center (345) rather than collapsing left.
+      expect(res.routes[1][0].x).toBeGreaterThanOrEqual(315);
+    }
+  });
+
+  it('attaches an incremental wire to a leaf face without crossing an adopted incumbent wire', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'top', x: 40, y: 40, width: 400, height: 80 },
+      { id: 'middle', x: 40, y: 220, width: 400, height: 80 },
+      { id: 'bottom', x: 40, y: 420, width: 400, height: 80 },
+    ];
+    const adoptedSpine: readonly [number, number][] = [
+      [270, 220],
+      [270, 120],
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 1, face: 'up' },
+        to: { entityIndex: 0, face: 'down' },
+        adoptedPoints: adoptedSpine,
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 2, face: 'up' },
+        to: { entityIndex: 0, face: 'down' },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      expect(countProperCrossings(res.routes[0], res.routes[1])).toBe(0);
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {
