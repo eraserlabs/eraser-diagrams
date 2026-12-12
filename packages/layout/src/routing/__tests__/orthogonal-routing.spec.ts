@@ -862,6 +862,29 @@ describe('orthogonal channel-skeleton routing', () => {
       expect(Math.abs(rightEndX - 514)).toBeLessThanOrEqual(2);
     }
   });
+
+  it('centers a bent single-port entry onto a wide horizontal container despite a 50px corner overhang', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'start', x: 200, y: 24, width: 138, height: 72 },
+      { id: 'overhang', x: 365, y: 24, width: 100, height: 72 },
+      { id: 'wideGroup', x: 415, y: 174, width: 404, height: 164, isContainer: true },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'down' },
+        to: { entityIndex: 2, face: 'up' },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      const endX = res.routes[0][res.routes[0].length - 1].x;
+      // Lands near wideGroup center (617), not trapped under the 50px overhang [415..465].
+      expect(Math.abs(endX - 617)).toBeLessThanOrEqual(16);
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {

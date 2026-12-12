@@ -729,21 +729,16 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
           pinned: true,
         });
         const dev = Math.abs(track - fCenter) / fHalf;
-        const faceSpanLen = fHalf * 2;
-        const ivLen = interval[1] - interval[0];
-        const isWideSpanContainer =
-          entity.isContainer === true && (faceSpanLen >= 360 || (deg >= 2 && faceSpanLen >= 180));
-        const isSinglePort = deg <= 1 && !isWideSpanContainer;
-        const isCornerSliver = deg <= 1 && dev > 0.7 && ivLen < 40;
+        const isMultiPortContainer = entity.isContainer === true && deg >= 2 && fHalf * 2 >= 180;
         const centerPen =
           customCenterPen !== undefined
             ? customCenterPen
             : pinned
               ? 0
-              : isCornerSliver || (isSinglePort && dev > 0.55)
-                ? 680 * dev * dev
-                : isWideSpanContainer
-                  ? dev * dev * 16
+              : isMultiPortContainer
+                ? dev * dev * 16
+                : deg <= 1 && dev > 0.55
+                  ? 680 * dev * dev
                   : dev > 0.35
                     ? 260 * dev * dev
                     : dev * dev * 45;
