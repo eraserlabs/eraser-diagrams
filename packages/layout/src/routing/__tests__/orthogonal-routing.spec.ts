@@ -885,6 +885,34 @@ describe('orthogonal channel-skeleton routing', () => {
       expect(Math.abs(endX - 617)).toBeLessThanOrEqual(16);
     }
   });
+
+  it('prefers symmetric Z-bends over an off-center straight drop on a 2-branch fan to preserve a downstream spine', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'start', x: 200, y: 24, width: 138, height: 72 },
+      { id: 'note', x: 365, y: 24, width: 100, height: 72 },
+      { id: 'a', x: 143, y: 236, width: 138, height: 72 },
+      { id: 'b', x: 143, y: 367, width: 138, height: 72 },
+      { id: 'rightGroup', x: 415, y: 174, width: 404, height: 164, isContainer: true },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      { requestIndex: 0, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 2, face: 'up' } },
+      { requestIndex: 1, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 3, face: 'up' } },
+      { requestIndex: 2, from: { entityIndex: 0, face: 'down' }, to: { entityIndex: 4, face: 'up' } },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      // Both branches from start:down Z-bend symmetrically instead of a crooked straight drop breaking a -> b.
+      expect(res.routes[0]).toHaveLength(4);
+      expect(res.routes[2]).toHaveLength(4);
+      const startToAEndX = res.routes[0][res.routes[0].length - 1].x;
+      const aToBStartX = res.routes[1][0].x;
+      // Unbroken straight run through a -> b at x = 212.
+      expect(Math.abs(startToAEndX - aToBStartX)).toBeLessThanOrEqual(1);
+      expect(Math.abs(startToAEndX - 212)).toBeLessThanOrEqual(1);
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {

@@ -978,25 +978,39 @@ export const channelSkeletonSearcher: TopologySearcher<ChannelSkeletonWorld> = {
               req.from.entityIndex,
               req.to.entityIndex,
             );
-            const fromIsWideContainer =
-              fromEnt.isContainer === true && spanFrom[1] - spanFrom[0] >= 180;
-            const toIsWideContainer = toEnt.isContainer === true && spanTo[1] - spanTo[0] >= 180;
+            const fromSpanLen = spanFrom[1] - spanFrom[0];
+            const toSpanLen = spanTo[1] - spanTo[0];
+            const fromIsWideContainer = fromEnt.isContainer === true && fromSpanLen >= 180;
+            const toIsWideContainer = toEnt.isContainer === true && toSpanLen >= 180;
             const fromMultiPort =
               (faceDegree.get(`${req.from.entityIndex}:${req.from.face}`) ?? 1) >= 2;
             const toMultiPort = (faceDegree.get(`${req.to.entityIndex}:${req.to.face}`) ?? 1) >= 2;
+            const fromWideMultiPort = fromMultiPort && (fromIsWideContainer || fromSpanLen >= 260);
+            const toWideMultiPort = toMultiPort && (toIsWideContainer || toSpanLen >= 260);
+            const fromNormalFan = fromMultiPort && !fromWideMultiPort;
+            const toNormalFan = toMultiPort && !toWideMultiPort;
+            const fromMaxDev =
+              fromIsWideContainer || fromBlockedCenter || fromWideMultiPort
+                ? 0.9
+                : toNormalFan
+                  ? 0.25
+                  : 0.55;
+            const toMaxDev =
+              toIsWideContainer || toBlockedCenter || toWideMultiPort
+                ? 0.9
+                : fromNormalFan
+                  ? 0.25
+                  : 0.55;
             for (const track of candidates) {
-              const devFrom =
-                Math.abs(track - cFrom) / Math.max(1, (spanFrom[1] - spanFrom[0]) * 0.5);
-              const devTo = Math.abs(track - cTo) / Math.max(1, (spanTo[1] - spanTo[0]) * 0.5);
-              const fromExempt = fromIsWideContainer || fromBlockedCenter || fromMultiPort;
-              const toExempt = toIsWideContainer || toBlockedCenter || toMultiPort;
-              if (
-                faceGap > 12 &&
-                ((!fromExempt && devFrom > 0.55) ||
-                  (!toExempt && devTo > 0.55) ||
-                  devFrom > 0.9 ||
-                  devTo > 0.9)
-              ) {
+              const distFrom = Math.abs(track - cFrom);
+              const distTo = Math.abs(track - cTo);
+              const devFrom = distFrom / Math.max(1, fromSpanLen * 0.5);
+              const devTo = distTo / Math.max(1, toSpanLen * 0.5);
+              const fromExempt = fromIsWideContainer || fromBlockedCenter || fromWideMultiPort;
+              const toExempt = toIsWideContainer || toBlockedCenter || toWideMultiPort;
+              const fromTooOff = devFrom > fromMaxDev && (devFrom > 0.55 || distFrom > 14);
+              const toTooOff = devTo > toMaxDev && (devTo > 0.55 || distTo > 14);
+              if (faceGap > 12 && (fromTooOff || toTooOff)) {
                 continue;
               }
               const a = axisPoint(axis, pFrom, track);
