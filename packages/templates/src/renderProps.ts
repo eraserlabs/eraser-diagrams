@@ -17,6 +17,13 @@ const groupPaints: Record<string, JsonSchema> = {
   titleSurfaceColor: CssColor,
 };
 
+/** The line after the name, and the border color it takes when that is the pool's and not its own. */
+const swimlanePaints: Record<string, JsonSchema> = {
+  ...groupPaints,
+  headerLinePath: { type: 'string' },
+  headerLineColor: { type: 'string' },
+};
+
 const tableRenderProps: Record<string, JsonSchema> = {
   ...surfacePaints,
   ...washPaints,
@@ -39,8 +46,8 @@ export const stockRenderProps: Record<string, Record<string, JsonSchema>> = {
   Event: surfacePaints,
   Gateway: surfacePaints,
   Group: groupPaints,
-  Lane: groupPaints,
-  Pool: { ...groupPaints, laneDividerPath: { type: 'string' } },
+  Lane: swimlanePaints,
+  Pool: { ...swimlanePaints, laneDividerPath: { type: 'string' } },
   DatabaseTable: tableRenderProps,
   ClassBox: tableRenderProps,
   Relationship: { startMarker: { type: 'string' }, endMarker: { type: 'string' } },
