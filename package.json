@@ -34,7 +34,7 @@
     "@eraserlabs/diagrams": "workspace:*",
     "@eraserlabs/resolve": "workspace:*",
     "@types/node": "^22.10.0",
-    "concurrently": "^10.0.3",
+    "concurrently": "^10.1.0",
     "dependency-cruiser": "^16.10.0",
     "esbuild": "0.25.12",
     "husky": "^9.1.7",
@@ -42,7 +42,7 @@
     "prettier": "^3.4.2",
     "tsx": "^4.23.1",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.0"
+    "vitest": "^4.1.12"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

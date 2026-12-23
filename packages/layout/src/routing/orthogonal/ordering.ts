@@ -1,7 +1,7 @@
-import { axisOrthMin, axisStart } from '../../rangeUtils.js';
+import { axisOrthMin, axisStart, midpoint } from '../../rangeUtils.js';
 import type { Axis, XYPoint } from '../../types.js';
-import { isPointEndpoint } from '../contract.js';
-import { segmentAxis } from '../geometry.js';
+import { isPointEndpoint, portRangeUsableSpan, type RouteEndpoint } from '../contract.js';
+import { faceCrossSpan, segmentAxis } from '../geometry.js';
 import { ORTHOGONAL_EPSILON, type RoutingScene } from './scene.js';
 import type { OrthogonalRoutingRequest, RouteTopology } from './types.js';
 
@@ -215,30 +215,7 @@ export function buildOrderingPlan(
   // Assign deterministic multi-bend chirality cluster ranks to coincident runs on each axis.
   let forcedCrossings = 0;
   for (const axis of ['x', 'y'] as const) {
-    const byTrack = new Map<number, RouteRun[]>();
-    for (const run of runs) {
-      if (run.axis !== axis) {
-        continue;
-      }
-      const key = Math.round(run.initialTrack * 100);
-      const bucket = byTrack.get(key);
-      if (bucket) {
-        bucket.push(run);
-      } else {
-        byTrack.set(key, [run]);
-      }
-    }
-
-    for (const bucket of byTrack.values()) {
-      if (bucket.length <= 1) {
-        continue;
-      }
-      const { ordered, forced } = rankCoincidentBucket(bucket, runs, topologies, varOfRun);
-      forcedCrossings += forced;
-      for (let rank = 0; rank < ordered.length; rank += 1) {
-        ordered[rank].clusterRank = rank;
-      }
-    }
+    forcedCrossings += assignCoincidentClusterRanks(runs, topologies, varOfRun, axis, true);
   }
 
   return {
@@ -249,6 +226,54 @@ export function buildOrderingPlan(
     varCount: runsOfVar.length,
     runsOfVar,
   };
+}
+
+/**
+ * Re-rank coincident runs on `axis` using their current tracks & travel spans whenever alternating
+ * QP passes move perpendicular neighbors so two previously-disjoint runs on the same track now
+ * overlap (preventing arbitrary `id` tie-breaks from inverting planar chirality!).
+ */
+export function refreshAxisCoincidentRanks(
+  plan: OrderingPlan,
+  topologies: readonly (RouteTopology | undefined)[],
+  axis: Axis,
+): void {
+  assignCoincidentClusterRanks(plan.runs, topologies, plan.varOfRun, axis, false);
+}
+
+function assignCoincidentClusterRanks(
+  runs: readonly RouteRun[],
+  topologies: readonly (RouteTopology | undefined)[],
+  varOfRun: Int32Array,
+  axis: Axis,
+  useInitialTrack: boolean,
+): number {
+  let forcedCrossings = 0;
+  const byTrack = new Map<number, RouteRun[]>();
+  for (const run of runs) {
+    if (run.axis !== axis) {
+      continue;
+    }
+    const key = Math.round((useInitialTrack ? run.initialTrack : run.track) * 100);
+    const bucket = byTrack.get(key);
+    if (bucket) {
+      bucket.push(run);
+    } else {
+      byTrack.set(key, [run]);
+    }
+  }
+
+  for (const bucket of byTrack.values()) {
+    if (bucket.length <= 1) {
+      continue;
+    }
+    const { ordered, forced } = rankCoincidentBucket(bucket, runs, topologies, varOfRun);
+    forcedCrossings += forced;
+    for (let rank = 0; rank < ordered.length; rank += 1) {
+      ordered[rank].clusterRank = rank;
+    }
+  }
+  return forcedCrossings;
 }
 
 /**
@@ -658,4 +683,167 @@ export function buildAxisVisibilityDag(
   }
 
   return [...edges.values()];
+}
+
+const COLLAPSE_PORT_EDGE_INSET_PX = 8;
+
+/**
+ * Collapse short monotone staircase jogs (`sPrev`, `sJog`, `sNext` with `sPrev.dir === sNext.dir`)
+ * on a `>= 6`-point polyline whenever obstacle-free, terminal-constraint safe, and non-increasing
+ * in container border crossings and group title hits. Shared by skeleton cleanup and post-QP polish.
+ */
+export function collapseMonotoneMicroJogs(
+  scene: RoutingScene,
+  initialPoints: readonly XYPoint[],
+  from: RouteEndpoint,
+  to: RouteEndpoint,
+  options: { readonly maxInteriorPx: number; readonly maxTerminalPx?: number },
+): XYPoint[] {
+  let pts = initialPoints.map((p) => ({ x: p.x, y: p.y }));
+  if (pts.length < 6) {
+    return pts;
+  }
+  const maxTerminalPx = options.maxTerminalPx ?? 0;
+  let curContCross = scene.countContainerCrossings(pts);
+  let curTitleHits = scene.countTitleHits(pts);
+
+  const isPinned = (ep: RouteEndpoint): boolean =>
+    isPointEndpoint(ep) ||
+    ep.authoredTrack !== undefined ||
+    ep.repairPinTrack !== undefined ||
+    ep.portGroup !== undefined;
+
+  const terminalTrackOk = (ep: RouteEndpoint, target: number, oldTrack: number): boolean => {
+    if (isPointEndpoint(ep)) {
+      return Math.abs(target - oldTrack) <= ORTHOGONAL_EPSILON;
+    }
+    const ent = scene.entities[ep.entityIndex];
+    if (ep.portRange) {
+      const [uLo, uHi] = portRangeUsableSpan(ep.portRange);
+      return target >= uLo - ORTHOGONAL_EPSILON && target <= uHi + ORTHOGONAL_EPSILON;
+    }
+    const fSpan = faceCrossSpan(ent, ep.face);
+    const fLen = fSpan[1] - fSpan[0];
+    const inset = Math.min(COLLAPSE_PORT_EDGE_INSET_PX, fLen * 0.25);
+    if (
+      target < fSpan[0] + inset - ORTHOGONAL_EPSILON ||
+      target > fSpan[1] - inset + ORTHOGONAL_EPSILON
+    ) {
+      return false;
+    }
+    if (ent.isContainer !== true && fLen < 360) {
+      const center = midpoint(fSpan);
+      const half = Math.max(1, fLen * 0.5);
+      const maxDev = Math.max(0.65, Math.abs(oldTrack - center) / half + 0.08);
+      if (Math.abs(target - center) / half > maxDev) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const segInfo = (a: XYPoint, b: XYPoint): { axis: Axis; dir: 1 | -1; len: number } | null => {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    if (Math.abs(dy) <= ORTHOGONAL_EPSILON && Math.abs(dx) > ORTHOGONAL_EPSILON) {
+      return { axis: 'x', dir: dx > 0 ? 1 : -1, len: Math.abs(dx) };
+    }
+    if (Math.abs(dx) <= ORTHOGONAL_EPSILON && Math.abs(dy) > ORTHOGONAL_EPSILON) {
+      return { axis: 'y', dir: dy > 0 ? 1 : -1, len: Math.abs(dy) };
+    }
+    return null;
+  };
+
+  const startK = maxTerminalPx > 0 ? 1 : 2;
+  for (let guard = 0; guard < 8 && pts.length >= 6; guard += 1) {
+    let progress = false;
+    const endK = maxTerminalPx > 0 ? pts.length - 2 : pts.length - 3;
+    for (let k = startK; k < endK && !progress; k += 1) {
+      const sPrev = segInfo(pts[k - 1], pts[k]);
+      const sJog = segInfo(pts[k], pts[k + 1]);
+      const sNext = segInfo(pts[k + 1], pts[k + 2]);
+      if (
+        !sPrev ||
+        !sJog ||
+        !sNext ||
+        sPrev.axis !== sNext.axis ||
+        sPrev.dir !== sNext.dir ||
+        sJog.axis === sPrev.axis
+      ) {
+        continue;
+      }
+      const isPrevTerm = k === 1;
+      const isNextTerm = k === pts.length - 3;
+      const maxLen = isPrevTerm || isNextTerm ? maxTerminalPx : options.maxInteriorPx;
+      if (sJog.len < 0.5 || sJog.len > maxLen) {
+        continue;
+      }
+      const prevPinned = isPrevTerm && isPinned(from);
+      const nextPinned = isNextTerm && isPinned(to);
+      if (prevPinned && nextPinned) {
+        continue;
+      }
+
+      const mainAxis = sPrev.axis;
+      const trackPrev = mainAxis === 'x' ? pts[k].y : pts[k].x;
+      const trackNext = mainAxis === 'x' ? pts[k + 1].y : pts[k + 1].x;
+      const targets = prevPinned
+        ? [trackPrev]
+        : nextPinned
+          ? [trackNext]
+          : isPrevTerm && !isNextTerm
+            ? [trackPrev, trackNext]
+            : [trackNext, trackPrev];
+
+      for (const target of targets) {
+        if (isPrevTerm && !prevPinned && !terminalTrackOk(from, target, trackPrev)) {
+          continue;
+        }
+        if (isNextTerm && !nextPinned && !terminalTrackOk(to, target, trackNext)) {
+          continue;
+        }
+        if (k >= 2) {
+          const bSeg = segInfo(pts[k - 2], pts[k - 1]);
+          const bStart = mainAxis === 'x' ? pts[k - 2].y : pts[k - 2].x;
+          if (!bSeg || (target - bStart) * bSeg.dir < (k === 2 ? 4 : 2)) {
+            continue;
+          }
+        }
+        if (k + 3 < pts.length) {
+          const aSeg = segInfo(pts[k + 2], pts[k + 3]);
+          const aEnd = mainAxis === 'x' ? pts[k + 3].y : pts[k + 3].x;
+          if (!aSeg || (aEnd - target) * aSeg.dir < (k + 3 === pts.length - 1 ? 4 : 2)) {
+            continue;
+          }
+        }
+        const cand = pts.map((p) => ({ x: p.x, y: p.y }));
+        if (mainAxis === 'x') {
+          cand[k - 1].y = target;
+          cand[k + 2].y = target;
+        } else {
+          cand[k - 1].x = target;
+          cand[k + 2].x = target;
+        }
+        cand.splice(k, 2);
+        const simp = simplifyOrthogonalPoints(cand);
+        if (
+          simp.length > pts.length - 2 ||
+          !scene.isRouteGeomValid(simp, from, to) ||
+          scene.countContainerCrossings(simp) > curContCross ||
+          scene.countTitleHits(simp) > curTitleHits
+        ) {
+          continue;
+        }
+        pts = simp;
+        curContCross = scene.countContainerCrossings(pts);
+        curTitleHits = scene.countTitleHits(pts);
+        progress = true;
+        break;
+      }
+    }
+    if (!progress) {
+      break;
+    }
+  }
+  return pts;
 }

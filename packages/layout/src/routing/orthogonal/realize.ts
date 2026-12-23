@@ -9,6 +9,7 @@ import {
   outwardSign,
   terminalFacePlane,
 } from '../geometry.js';
+import { crossingHits } from '../measure/crossings.js';
 import {
   applyParallelLabelStepBreathing,
   assignProvisionalLabels,
@@ -18,7 +19,9 @@ import {
 import {
   buildAxisVisibilityDag,
   buildOrderingPlan,
+  collapseMonotoneMicroJogs,
   MIN_RUN_GAP_PX,
+  refreshAxisCoincidentRanks,
   simplifyOrthogonalPoints,
   type OrderingPlan,
   type RouteRun,
@@ -46,6 +49,8 @@ const PORT_EDGE_INSET_PX = 8;
 const IDEAL_PORT_GAP_PX = 16;
 const MIN_LEG_LENGTH_PX = 2;
 const LARGE_CONTAINER_FACE_PX = 200;
+const MAX_INTERIOR_JOG_COLLAPSE_PX = 20;
+const MAX_TERMINAL_JOG_COLLAPSE_PX = 16;
 
 export interface RealizationOutput {
   readonly routes: readonly (readonly XYPoint[])[];
@@ -128,17 +133,21 @@ export function realizeTopologies(
   options: { readonly labelBreathing: boolean; readonly skipStepBreathing?: boolean },
 ): RealizationOutput {
   const tOrder = performance.now();
-  const plan = buildOrderingPlan(requests, topologies);
-  resolveOpposingPinnedStubOrder(scene, topologies, plan);
+  let activeTopologies: readonly (RouteTopology | undefined)[] = topologies;
+  let plan = buildOrderingPlan(requests, activeTopologies);
+  resolveOpposingPinnedStubOrder(scene, activeTopologies, plan);
   const orderingMs = performance.now() - tOrder;
 
   let qpComponents = 0;
   let qpCapacityReductions = 0;
   // Cache exact physical bounds per variable across alternating passes when a run & its
   // perpendicular neighbors haven't moved (skips ~50% of clearTrackBounds + rayDistance R-tree queries!).
-  const boundsCache: (BoundsCacheEntry | undefined)[] = new Array(plan.varCount);
+  let boundsCache: (BoundsCacheEntry | undefined)[] = new Array(plan.varCount);
 
   const runAlternatingPass = (
+    targetTopologies: readonly (RouteTopology | undefined)[],
+    targetPlan: OrderingPlan,
+    targetCache: (BoundsCacheEntry | undefined)[],
     labelFootprints?: ReadonlyMap<number, ProvisionalLabelFootprint>,
     quantize = true,
   ): void => {
@@ -146,25 +155,51 @@ export function realizeTopologies(
       const stats = solveAxisPass(
         scene,
         requests,
-        topologies,
+        targetTopologies,
         families,
-        plan,
+        targetPlan,
         axis,
         labelFootprints,
         quantize,
-        boundsCache,
+        targetCache,
       );
       qpComponents += stats.components;
       qpCapacityReductions += stats.capacityReductions;
-      syncTravelSpans(plan);
+      syncTravelSpans(targetPlan);
     }
   };
 
   // Pass 1: Geometry + movable ports + clearance + face mirror + family bend alignment.
   const tQp1 = performance.now();
-  runAlternatingPass(undefined, false);
+  runAlternatingPass(activeTopologies, plan, boundsCache, undefined, false);
   // One quick second geometric sweep stabilizes coupled X/Y bends (e.g. Z-routes & stubs).
-  runAlternatingPass(undefined, true);
+  runAlternatingPass(activeTopologies, plan, boundsCache, undefined, true);
+
+  // Post-Pass-1 monotone micro-jog collapse: when QP pulls two same-direction runs within a few
+  // pixels across open space (stopped only by the leg-monotonicity guard), collapse the redundant
+  // jog and re-solve Pass 1 cleanly if globally crossing-, overlap-, and clearance-safe.
+  const collapsed = collapseRealizedMicroJogs(scene, activeTopologies, plan);
+  if (collapsed.collapsedRoutes.length > 0) {
+    const nextPlan = buildOrderingPlan(requests, collapsed.topologies);
+    resolveOpposingPinnedStubOrder(scene, collapsed.topologies, nextPlan);
+    const nextCache: (BoundsCacheEntry | undefined)[] = new Array(nextPlan.varCount);
+    runAlternatingPass(collapsed.topologies, nextPlan, nextCache, undefined, false);
+    runAlternatingPass(collapsed.topologies, nextPlan, nextCache, undefined, true);
+    if (
+      isCollapsedRealizationSafe(
+        scene,
+        activeTopologies,
+        plan,
+        collapsed.topologies,
+        nextPlan,
+        collapsed.collapsedRoutes,
+      )
+    ) {
+      activeTopologies = collapsed.topologies;
+      plan = nextPlan;
+      boundsCache = nextCache;
+    }
+  }
   const qpPass1Ms = performance.now() - tQp1;
 
   // Mid-pass: Provisional staggered label assignment + safe Pass 2 label-breathing QP.
@@ -183,7 +218,7 @@ export function realizeTopologies(
         pass1Tracks[i] = plan.runs[i].track;
       }
       const pass1Coincident = countCoincidentRunPairs(plan.runs);
-      runAlternatingPass(footprints, true);
+      runAlternatingPass(activeTopologies, plan, boundsCache, footprints, true);
       // Safety guard: never let Pass 2 label breathing introduce new coincident ink!
       if (countCoincidentRunPairs(plan.runs) > pass1Coincident) {
         for (let i = 0; i < plan.runs.length; i += 1) {
@@ -197,7 +232,7 @@ export function realizeTopologies(
 
   // Emit final polylines, re-anchoring terminals to exact unsnapped source faces & outlines.
   const routes: (readonly XYPoint[])[] = requests.map((_, routeIndex) => {
-    const topo = topologies[routeIndex];
+    const topo = activeTopologies[routeIndex];
     const runIds = plan.routeRunIds[routeIndex];
     if (!topo || runIds.length === 0) {
       return [];
@@ -640,6 +675,7 @@ function solveAxisPass(
         }
       : undefined;
 
+  refreshAxisCoincidentRanks(plan, topologies, axis);
   const visEdges = buildAxisVisibilityDag(scene, plan, axis, labelGapLookup);
   const separations: QpSeparation[] = [];
   for (const e of visEdges) {
@@ -1519,14 +1555,27 @@ function emitRoutePolyline(
   topo: RouteTopology,
   runs: readonly RouteRun[],
   runIds: readonly number[],
+  snapped = false,
 ): XYPoint[] {
   const first = runs[runIds[0]];
   const last = runs[runIds[runIds.length - 1]];
   const fromInward = scene.isInwardContainerConnection(topo.from, topo.to);
   const toInward = scene.isInwardContainerConnection(topo.to, topo.from);
 
-  const startPt = scene.emittedEndpointPoint(topo.from, first.track, fromInward);
-  const endPt = scene.emittedEndpointPoint(topo.to, last.track, toInward);
+  const endPtOf = (ep: RouteTopology['from'], track: number, inward: boolean): XYPoint => {
+    if (!snapped) {
+      return scene.emittedEndpointPoint(ep, track, inward);
+    }
+    if (isPointEndpoint(ep)) {
+      return { x: ep.x, y: ep.y };
+    }
+    const entity = scene.entities[ep.entityIndex];
+    const plane = inward ? facePlane(entity, ep.face) : terminalFacePlane(entity, ep.face);
+    return axisPoint(faceNormalAxis(ep.face), plane, track);
+  };
+
+  const startPt = endPtOf(topo.from, first.track, fromInward);
+  const endPt = endPtOf(topo.to, last.track, toInward);
 
   if (runIds.length === 1) {
     return [startPt, endPt];
@@ -1541,4 +1590,130 @@ function emitRoutePolyline(
   }
   pts.push(endPt);
   return simplifyOrthogonalPoints(pts);
+}
+
+function emitSnappedRoutes(
+  scene: RoutingScene,
+  topologies: readonly (RouteTopology | undefined)[],
+  plan: OrderingPlan,
+): (readonly XYPoint[])[] {
+  return topologies.map((topo, r) =>
+    !topo || !plan.routeRunIds[r]?.length
+      ? []
+      : topo.adopted
+        ? topo.points
+        : emitRoutePolyline(scene, topo, plan.runs, plan.routeRunIds[r], true),
+  );
+}
+
+/**
+ * After Pass 1 QP, collapse `>= 6`-point routes where QP pulled two same-direction runs within a
+ * short micro-jog across open space using the shared `collapseMonotoneMicroJogs`.
+ */
+function collapseRealizedMicroJogs(
+  scene: RoutingScene,
+  topologies: readonly (RouteTopology | undefined)[],
+  plan: OrderingPlan,
+): { readonly topologies: (RouteTopology | undefined)[]; readonly collapsedRoutes: number[] } {
+  let hasCandidate = false;
+  for (let r = 0; !hasCandidate && r < topologies.length; r += 1) {
+    const topo = topologies[r];
+    const runIds = plan.routeRunIds[r];
+    if (!topo || topo.adopted || !runIds || runIds.length < 5) {
+      continue;
+    }
+    for (let k = 1; k + 1 < runIds.length; k += 1) {
+      const prev = plan.runs[runIds[k - 1]];
+      const next = plan.runs[runIds[k + 1]];
+      if (prev.axis !== next.axis || prev.dir !== next.dir) {
+        continue;
+      }
+      const jogLen = Math.abs(next.track - prev.track);
+      const maxJog =
+        k === 1 || k === runIds.length - 2
+          ? MAX_TERMINAL_JOG_COLLAPSE_PX
+          : MAX_INTERIOR_JOG_COLLAPSE_PX;
+      if (jogLen >= 0.5 && jogLen <= maxJog) {
+        hasCandidate = true;
+        break;
+      }
+    }
+  }
+  if (!hasCandidate) {
+    return { topologies: [...topologies], collapsedRoutes: [] };
+  }
+
+  const snapped = emitSnappedRoutes(scene, topologies, plan);
+  const out: (RouteTopology | undefined)[] = [...topologies];
+  const collapsedRoutes: number[] = [];
+  const keepIv = (ep: RouteTopology['from'], pt: XYPoint, iv?: readonly [number, number]) => {
+    if (!iv || isPointEndpoint(ep)) {
+      return iv;
+    }
+    const tr = faceNormalAxis(ep.face) === 'x' ? pt.y : pt.x;
+    return tr >= iv[0] + 4 && tr <= iv[1] - 4 ? iv : undefined;
+  };
+  for (let r = 0; r < topologies.length; r += 1) {
+    const topo = topologies[r];
+    if (!topo || topo.adopted || snapped[r].length < 6) {
+      continue;
+    }
+    const nextPts = collapseMonotoneMicroJogs(scene, snapped[r], topo.from, topo.to, {
+      maxInteriorPx: MAX_INTERIOR_JOG_COLLAPSE_PX,
+      maxTerminalPx: MAX_TERMINAL_JOG_COLLAPSE_PX,
+    });
+    if (nextPts.length < snapped[r].length) {
+      out[r] = {
+        ...topo,
+        points: nextPts,
+        fromInterval: keepIv(topo.from, nextPts[0], topo.fromInterval),
+        toInterval: keepIv(topo.to, nextPts[nextPts.length - 1], topo.toInterval),
+      };
+      collapsedRoutes.push(r);
+    }
+  }
+  if (collapsedRoutes.length > 0) {
+    for (let r = 0; r < topologies.length; r += 1) {
+      const topo = topologies[r];
+      if (topo && !topo.adopted && out[r] === topo && snapped[r].length >= 2) {
+        out[r] = { ...topo, points: snapped[r] };
+      }
+    }
+  }
+  return { topologies: out, collapsedRoutes };
+}
+
+function isCollapsedRealizationSafe(
+  scene: RoutingScene,
+  oldTopologies: readonly (RouteTopology | undefined)[],
+  oldPlan: OrderingPlan,
+  newTopologies: readonly (RouteTopology | undefined)[],
+  newPlan: OrderingPlan,
+  collapsedRoutes: readonly number[],
+): boolean {
+  if (countCoincidentRunPairs(newPlan.runs) > countCoincidentRunPairs(oldPlan.runs)) {
+    return false;
+  }
+  const oldRoutes = emitSnappedRoutes(scene, oldTopologies, oldPlan);
+  const newRoutes = emitSnappedRoutes(scene, newTopologies, newPlan);
+  const totalTitles = (list: readonly (readonly XYPoint[])[]) =>
+    list.reduce((sum, pts) => sum + scene.countTitleHits(pts), 0);
+  if (totalTitles(newRoutes) > totalTitles(oldRoutes)) {
+    return false;
+  }
+  for (const r of collapsedRoutes) {
+    const topo = newTopologies[r];
+    const pts = newRoutes[r];
+    if (
+      !topo ||
+      !scene.isRouteGeomValid(pts, topo.from, topo.to) ||
+      scene.countContainerCrossings(pts) > scene.countContainerCrossings(oldRoutes[r])
+    ) {
+      return false;
+    }
+  }
+  const countCrossings = (list: readonly (readonly XYPoint[])[]) =>
+    crossingHits(list.map((pts, i) => ({ connId: String(i), from: '', to: '', points: [...pts] })))
+      .length;
+  return countCrossings(newRoutes) <= countCrossings(oldRoutes);
 }
