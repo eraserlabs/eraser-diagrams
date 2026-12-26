@@ -300,6 +300,18 @@ export function evaluateUnifiedQuality(
         scalar += ec;
         routeDefectScore[r] += ec;
       }
+      // Strongly penalize wrapping a forward-facing route behind its own source or target entity.
+      const wrapSlab = scene.forwardWrapSlab(topo.from, topo.to);
+      if (
+        wrapSlab &&
+        pts.some((p) => {
+          const v = wrapSlab.axisNum === 0 ? p.x : p.y;
+          return v < wrapSlab.minBack - 1 || v > wrapSlab.maxBack + 1;
+        })
+      ) {
+        scalar += 900;
+        routeDefectScore[r] += 900;
+      }
     }
 
     // Penalize redundant container border crossings (topologically excess beyond the minimum:

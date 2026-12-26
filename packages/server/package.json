@@ -23,7 +23,7 @@
   "dependencies": {
     "@eraserlabs/diagrams": "workspace:*",
     "@eraserlabs/resolve": "workspace:*",
-    "fastify": "^5.10.0"
+    "fastify": "^5.12.10"
   },
   "devDependencies": {
     "@eraserlabs/render": "workspace:*",

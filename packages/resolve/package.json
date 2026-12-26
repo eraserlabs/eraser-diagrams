@@ -45,12 +45,12 @@
     "ajv": "^8.20.0",
     "fastest-levenshtein": "^1.0.16",
     "marked": "^18.0.6",
-    "parse5": "^8.0.1",
-    "postcss": "^8.5.18",
-    "sanitize-html": "2.18.1"
+    "parse5": "^8.1.1",
+    "postcss": "^8.5.35",
+    "sanitize-html": "2.19.0"
   },
   "devDependencies": {
-    "@types/sanitize-html": "^2.16.1",
+    "@types/sanitize-html": "^2.16.2",
     "fast-check": "^4.9.0"
   }
 }

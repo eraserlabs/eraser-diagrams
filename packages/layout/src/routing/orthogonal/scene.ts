@@ -1,3 +1,4 @@
+import { OPPOSITE_DIRECTION } from '../../directionUtils.js';
 import { LayoutManager } from '../../LayoutManager.js';
 import { LayoutTree } from '../../LayoutTree.js';
 import { clipFacePointToOutline } from '../../outline.js';
@@ -28,6 +29,7 @@ import {
   snapEntitiesToGrid,
   terminalFacePlane,
 } from '../geometry.js';
+import { terminalDirectionViolation } from '../measure/terminalDirection.js';
 import type {
   FaceVisibilityInterval,
   OrthogonalRoutingRequest,
@@ -917,6 +919,125 @@ export class RoutingScene implements RoutingSceneView {
       return point;
     }
     return clipFacePointToOutline(source, endpoint.face, point);
+  }
+  /** Count how many container borders an orthogonal polyline crosses strictly interior to the container span. */
+  countContainerCrossings(pts: readonly XYPoint[]): number {
+    if (this.containers.length === 0) {
+      return 0;
+    }
+    let count = 0;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const isH = Math.abs(a.y - b.y) <= ORTHOGONAL_EPSILON;
+      const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+      const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+      const tr = isH ? a.y : a.x;
+      for (let ci = 0; ci < this.containers.length; ci += 1) {
+        const c = this.entities[this.containers[ci]];
+        const cLo = isH ? c.x : c.y;
+        const cHi = isH ? c.x + c.width : c.y + c.height;
+        const crossLo = isH ? c.y : c.x;
+        const crossHi = isH ? c.y + c.height : c.x + c.width;
+        if (tr <= crossLo + ORTHOGONAL_EPSILON || tr >= crossHi - ORTHOGONAL_EPSILON) {
+          continue;
+        }
+        if (lo < cLo - ORTHOGONAL_EPSILON && hi > cLo + ORTHOGONAL_EPSILON) {
+          count += 1;
+        }
+        if (lo < cHi - ORTHOGONAL_EPSILON && hi > cHi + ORTHOGONAL_EPSILON) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }
+
+  /** Count group-title overlaps along a polyline. */
+  countTitleHits(pts: readonly XYPoint[]): number {
+    let hits = 0;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      hits += this.groupTitleOverlap(pts[i], pts[i + 1]).count;
+    }
+    return hits;
+  }
+
+  /** True when a polyline obeys terminal directions, clears obstacles, and keeps bends off faces. */
+  isRouteGeomValid(pts: readonly XYPoint[], from: RouteEndpoint, to: RouteEndpoint): boolean {
+    if (pts.length < 2) {
+      return false;
+    }
+    if (
+      (!isPointEndpoint(from) &&
+        !this.isInwardContainerConnection(from, to) &&
+        terminalDirectionViolation(pts, from.face, 'from')) ||
+      (!isPointEndpoint(to) &&
+        !this.isInwardContainerConnection(to, from) &&
+        terminalDirectionViolation(pts, to.face, 'to'))
+    ) {
+      return false;
+    }
+    const fromEnt = isPointEndpoint(from) ? -1 : from.entityIndex;
+    const toEnt = isPointEndpoint(to) ? -1 : to.entityIndex;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      if (
+        !this.segmentClear(
+          pts[i],
+          pts[i + 1],
+          i === 0 ? fromEnt : -1,
+          i + 1 === pts.length - 1 ? toEnt : -1,
+        )
+      ) {
+        return false;
+      }
+    }
+    for (let bi = 1; bi + 1 < pts.length; bi += 1) {
+      if (this.bendTouchesAnyFace(pts[bi])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Forward slab `[minBack, maxBack]` along the opposing face axis when `from` and `to` face each other. */
+  forwardWrapSlab(
+    from: RouteEndpoint,
+    to: RouteEndpoint,
+  ): { readonly axisNum: 0 | 1; readonly minBack: number; readonly maxBack: number } | undefined {
+    if (
+      isPointEndpoint(from) ||
+      isPointEndpoint(to) ||
+      from.entityIndex === to.entityIndex ||
+      to.face !== OPPOSITE_DIRECTION[from.face]
+    ) {
+      return undefined;
+    }
+    const fEnt = this.entities[from.entityIndex];
+    const tEnt = this.entities[to.entityIndex];
+    const sign = outwardSign(from.face);
+    const fPlane = terminalFacePlane(fEnt, from.face);
+    const tPlane = terminalFacePlane(tEnt, to.face);
+    if ((tPlane - fPlane) * sign <= ORTHOGONAL_EPSILON) {
+      return undefined;
+    }
+    const axisNum: 0 | 1 = faceNormalAxis(from.face) === 'x' ? 0 : 1;
+    const fBack =
+      axisNum === 0
+        ? sign > 0
+          ? fEnt.x
+          : fEnt.x + fEnt.width
+        : sign > 0
+          ? fEnt.y
+          : fEnt.y + fEnt.height;
+    const tBack =
+      axisNum === 0
+        ? sign > 0
+          ? tEnt.x + tEnt.width
+          : tEnt.x
+        : sign > 0
+          ? tEnt.y + tEnt.height
+          : tEnt.y;
+    return { axisNum, minBack: Math.min(fBack, tBack), maxBack: Math.max(fBack, tBack) };
   }
 }
 

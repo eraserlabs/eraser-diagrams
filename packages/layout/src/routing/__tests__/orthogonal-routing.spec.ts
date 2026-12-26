@@ -913,6 +913,85 @@ describe('orthogonal channel-skeleton routing', () => {
       expect(Math.abs(startToAEndX - 212)).toBeLessThanOrEqual(1);
     }
   });
+
+  it('avoids open-space S-bend kinks and backwards over-the-top wraps across bundles', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'group', x: 220, y: 240, width: 360, height: 340, isContainer: true },
+      { id: 'top0', x: 0, y: 0, width: 136, height: 72 },
+      { id: 'top1', x: 168, y: 0, width: 136, height: 72 },
+      { id: 'top2', x: 336, y: 0, width: 136, height: 72 },
+      { id: 'top3', x: 504, y: 0, width: 136, height: 72 },
+      { id: 'b00', x: 244, y: 292, width: 136, height: 72, containerId: 'group' },
+      { id: 'b01', x: 412, y: 292, width: 136, height: 72, containerId: 'group' },
+      { id: 'b10', x: 244, y: 392, width: 136, height: 72, containerId: 'group' },
+      { id: 'b11', x: 412, y: 392, width: 136, height: 72, containerId: 'group' },
+      { id: 'b20', x: 244, y: 492, width: 136, height: 72, containerId: 'group' },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      { requestIndex: 0, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 5, face: 'up' } },
+      { requestIndex: 1, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 6, face: 'up' } },
+      { requestIndex: 2, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 7, face: 'up' } },
+      { requestIndex: 3, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 9, face: 'up' } },
+      { requestIndex: 4, from: { entityIndex: 3, face: 'down' }, to: { entityIndex: 7, face: 'up' } },
+      { requestIndex: 5, from: { entityIndex: 3, face: 'down' }, to: { entityIndex: 8, face: 'up' } },
+      { requestIndex: 6, from: { entityIndex: 4, face: 'down' }, to: { entityIndex: 6, face: 'up' } },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      expect(res.routes[0]).toHaveLength(4);
+      expect(res.routes[1]).toHaveLength(4);
+      for (const route of res.routes) {
+        // Forward-facing down->up routes must not wrap backwards above the top row (y < 0).
+        expect(route.every((p) => p.y >= 0)).toBe(true);
+        if (route.length >= 6) {
+          for (let i = 1; i < route.length - 2; i += 1) {
+            const len = Math.abs(route[i + 1].x - route[i].x) + Math.abs(route[i + 1].y - route[i].y);
+            expect(len).toBeGreaterThanOrEqual(16);
+          }
+        }
+      }
+    }
+  });
+
+  it('collapses residual post-QP micro-jogs on multi-port overhang routes', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'group', x: 90, y: 280, width: 520, height: 360, isContainer: true },
+      { id: 'srcLeft', x: 40, y: 0, width: 140, height: 72 },
+      { id: 'srcRight', x: 560, y: 0, width: 148, height: 72 },
+      { id: 'r1c1', x: 120, y: 324, width: 136, height: 72, containerId: 'group' },
+      { id: 'r1c2', x: 284, y: 324, width: 136, height: 72, containerId: 'group' },
+      { id: 'r2c1', x: 120, y: 424, width: 136, height: 72, containerId: 'group' },
+      { id: 'r2c3', x: 452, y: 424, width: 136, height: 72, containerId: 'group' },
+      { id: 'r3c2', x: 284, y: 524, width: 136, height: 72, containerId: 'group' },
+      { id: 'r3c3', x: 452, y: 524, width: 136, height: 72, containerId: 'group' },
+    ];
+    const requests: OrthogonalRoutingRequest[] = [
+      { requestIndex: 0, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 3, face: 'up' } },
+      { requestIndex: 1, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 4, face: 'up' } },
+      { requestIndex: 2, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 5, face: 'up' } },
+      { requestIndex: 3, from: { entityIndex: 1, face: 'down' }, to: { entityIndex: 7, face: 'up' } },
+      { requestIndex: 4, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 6, face: 'up' } },
+      { requestIndex: 5, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 7, face: 'up' } },
+      { requestIndex: 6, from: { entityIndex: 2, face: 'down' }, to: { entityIndex: 8, face: 'up' } },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      expect(res.routes[3]).toHaveLength(4);
+      expect(res.routes[6]).toHaveLength(4);
+      for (const route of res.routes) {
+        if (route.length >= 6) {
+          for (let i = 1; i < route.length - 2; i += 1) {
+            const len = Math.abs(route[i + 1].x - route[i].x) + Math.abs(route[i + 1].y - route[i].y);
+            expect(len).toBeGreaterThanOrEqual(16);
+          }
+        }
+      }
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {

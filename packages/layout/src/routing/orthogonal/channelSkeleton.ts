@@ -15,7 +15,7 @@ import {
   outwardSign,
   terminalFacePlane,
 } from '../geometry.js';
-import { simplifyOrthogonalPoints } from './ordering.js';
+import { collapseMonotoneMicroJogs, simplifyOrthogonalPoints } from './ordering.js';
 import { ORTHOGONAL_EPSILON, type RoutingScene } from './scene.js';
 import type {
   FamilyPlan,
@@ -31,6 +31,7 @@ import { extractMaximalEmptyRects } from './merUtils.js';
 const BEND_COST = 72;
 const EXTRA_BEND_COST = 68;
 const U_TURN_PENALTY = 40;
+const BACK_WRAP_PENALTY = 550;
 const CONTAINER_MARGIN_TURN_COST = 28;
 const CROSSING_COST = 165;
 const TURN_VERTEX_COST = 24;
@@ -98,6 +99,8 @@ interface SkeletonScratch {
   stEdge: Int32Array;
   stParent: Int32Array;
   stStartCand: Int16Array;
+  stEntryStraightOcc: Int16Array;
+  stEntryHist: Float64Array;
   // Inline binary min-heap storage.
   heapCap: number;
   heapPrio: Float64Array;
@@ -166,6 +169,16 @@ function oppositeDir(dir: number): 0 | 1 | 2 | 3 {
   return ((dir + 2) & 3) as 0 | 1 | 2 | 3;
 }
 
+/** Exact Boole lower bound on straight-through wires surviving across an edge (`|S ∩ T| >= |S| + |T| - |E|`). */
+function sBendSureCross(entryOcc: number, exitOcc: number, edgeOcc: number): number {
+  if (entryOcc <= 0 || exitOcc <= 0) {
+    return 0;
+  }
+  const booled = entryOcc + exitOcc - edgeOcc;
+  const minBase = entryOcc < exitOcc ? entryOcc : exitOcc;
+  return booled > 0 ? (booled < minBase ? booled : minBase) : 0;
+}
+
 function coordKey(x: number, y: number): number {
   return (Math.round(x * 10) + 5_000_000) * 10_000_000 + (Math.round(y * 10) + 5_000_000);
 }
@@ -203,6 +216,8 @@ function createSkeletonScratch(
     stEdge: new Int32Array(initSt),
     stParent: new Int32Array(initSt),
     stStartCand: new Int16Array(initSt),
+    stEntryStraightOcc: new Int16Array(initSt),
+    stEntryHist: new Float64Array(initSt),
     heapCap: initHeap,
     heapPrio: new Float64Array(initHeap),
     heapState: new Int32Array(initHeap),
@@ -249,6 +264,8 @@ function growStatePool(s: SkeletonScratch): void {
   s.stEdge = growI32(s.stEdge);
   s.stParent = growI32(s.stParent);
   s.stStartCand = growI16(s.stStartCand);
+  s.stEntryStraightOcc = growI16(s.stEntryStraightOcc);
+  s.stEntryHist = growF64(s.stEntryHist);
   s.stCap = next;
 }
 
@@ -2487,6 +2504,7 @@ function searchSingleRouteOnSkeleton(
   const needLenY = labelH + 20;
   const needCrossY = labelW + 6;
   const isSelfLoop = fromEnt >= 0 && fromEnt === toEnt;
+  const wrapSlab = !allowAltFaces ? scene.forwardWrapSlab(req.from, req.to) : undefined;
 
   const bestCost = sc.bestCost;
   const bestCostStamp = sc.bestCostStamp;
@@ -2547,6 +2565,8 @@ function searchSingleRouteOnSkeleton(
     eid: number,
     parentSid: number,
     startCandIdx: number,
+    entryStraightOcc: number,
+    entryHist: number,
     priority: number,
   ): void => {
     if (stCount >= sc.stCap) {
@@ -2563,6 +2583,8 @@ function searchSingleRouteOnSkeleton(
     sc.stEdge[sid] = eid;
     sc.stParent[sid] = parentSid;
     sc.stStartCand[sid] = startCandIdx;
+    sc.stEntryStraightOcc[sid] = entryStraightOcc;
+    sc.stEntryHist[sid] = entryHist;
 
     if (heapLen >= sc.heapCap) {
       growHeap(sc);
@@ -2628,6 +2650,8 @@ function searchSingleRouteOnSkeleton(
         -1,
         -1,
         ci,
+        0,
+        0,
         cand.initCost + (dx + dy) * 0.75,
       );
     }
@@ -2737,6 +2761,8 @@ function searchSingleRouteOnSkeleton(
 
     const curPrevAxisDir = sc.stPrevAxisDir[curSid];
     const curStartCand = sc.stStartCand[curSid];
+    const curEntryStraightOcc = sc.stEntryStraightOcc[curSid];
+    const curEntryHist = sc.stEntryHist[curSid];
     const dirBase = curVert * 4;
     const revCurDir = (curDir + 2) & 3;
     const revPrevAxis = curPrevAxisDir !== 4 ? (curPrevAxisDir + 2) & 3 : -1;
@@ -2791,9 +2817,12 @@ function searchSingleRouteOnSkeleton(
       }
 
       let crossCost = 0;
+      let nextEntryStraightOcc = 0;
+      let nextEntryHist = 0;
       if (curEdge >= 0) {
         const perpOcc = (nextDir & 1) === 0 ? vertV[curVert] : vertH[curVert];
         const turnOcc = vertTurn[curVert];
+        const curEdgeOcc = edgeOcc[curEdge];
         if (!turned) {
           if (perpOcc > 0) {
             crossCost += CROSSING_COST * perpOcc + historyVert[curVert];
@@ -2801,13 +2830,49 @@ function searchSingleRouteOnSkeleton(
           if (turnOcc > 0) {
             crossCost += TURN_VERTEX_COST * turnOcc;
           }
+          if (curEntryStraightOcc > 0) {
+            const alongCurOcc = (curDir & 1) === 0 ? vertH[curVert] : vertV[curVert];
+            const survived = sBendSureCross(curEntryStraightOcc, alongCurOcc, curEdgeOcc);
+            const occNow = edgeOcc[eid];
+            nextEntryStraightOcc = survived < occNow ? survived : occNow;
+            nextEntryHist = nextEntryStraightOcc > 0 ? curEntryHist : 0;
+          }
         } else {
-          if (perpOcc > 0) {
+          // An S-bend (`curBends >= 1 && nextDir === curPrevAxisDir`) crosses every wire running
+          // straight through both entry and exit along this rail (Jordan curve theorem).
+          const sureCross =
+            curBends >= 1 && nextDir === curPrevAxisDir
+              ? sBendSureCross(curEntryStraightOcc, perpOcc, curEdgeOcc)
+              : 0;
+          const remPerp = perpOcc - sureCross;
+          if (sureCross > 0) {
+            const hPeak = curEntryHist > historyVert[curVert] ? curEntryHist : historyVert[curVert];
+            crossCost += CROSSING_COST * sureCross + hPeak;
+            if (remPerp > 0) {
+              crossCost += 30 * remPerp;
+            }
+          } else if (perpOcc > 0) {
             crossCost += 30 * perpOcc + historyVert[curVert] * 0.2;
           }
           if (turnOcc > 0) {
             crossCost += 12 * turnOcc;
           }
+          const alongNextOcc = (nextDir & 1) === 0 ? vertH[curVert] : vertV[curVert];
+          const occNow = edgeOcc[eid];
+          nextEntryStraightOcc = alongNextOcc < occNow ? alongNextOcc : occNow;
+          nextEntryHist = nextEntryStraightOcc > 0 ? historyVert[curVert] : 0;
+        }
+      }
+
+      // Discourage wrapping a forward-facing route completely behind its source or target entity.
+      let wrapCost = 0;
+      if (wrapSlab !== undefined && eAxis !== wrapSlab.axisNum) {
+        const tr = edgeTrack[eid];
+        if (
+          tr < wrapSlab.minBack - ORTHOGONAL_EPSILON ||
+          tr > wrapSlab.maxBack + ORTHOGONAL_EPSILON
+        ) {
+          wrapCost = BACK_WRAP_PENALTY;
         }
       }
 
@@ -2900,6 +2965,7 @@ function searchSingleRouteOnSkeleton(
         contCost +
         crossCost +
         congCost +
+        wrapCost +
         repairCost;
       const nextCost = curCost + (rawStep > 0.5 ? rawStep : 0.5);
       if (nextCost >= bestGoalTotal) {
@@ -2929,6 +2995,8 @@ function searchSingleRouteOnSkeleton(
           eid,
           curSid,
           curStartCand,
+          nextEntryStraightOcc,
+          nextEntryHist,
           nextF,
         );
       }
@@ -2968,7 +3036,9 @@ function searchSingleRouteOnSkeleton(
       : req.to;
 
   const rawSimplified = simplifyOrthogonalPoints(revPts);
-  const collapsedPts = collapseSkeletonMicroJogs(scene, rawSimplified, resolvedFrom, resolvedTo);
+  const collapsedPts = collapseMonotoneMicroJogs(scene, rawSimplified, resolvedFrom, resolvedTo, {
+    maxInteriorPx: MAX_MICRO_JOG_PX,
+  });
 
   return {
     topology: {
@@ -2985,167 +3055,6 @@ function searchSingleRouteOnSkeleton(
 }
 
 const MAX_MICRO_JOG_PX = 28;
-
-/** Count how many container borders a polyline crosses strictly interior to the container span. */
-function countPolylineContainerCrossings(scene: RoutingScene, pts: readonly XYPoint[]): number {
-  if (scene.containers.length === 0) {
-    return 0;
-  }
-  let count = 0;
-  for (let i = 0; i + 1 < pts.length; i += 1) {
-    const a = pts[i];
-    const b = pts[i + 1];
-    const isH = Math.abs(a.y - b.y) <= ORTHOGONAL_EPSILON;
-    const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
-    const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
-    const tr = isH ? a.y : a.x;
-    for (let ci = 0; ci < scene.containers.length; ci += 1) {
-      const c = scene.entities[scene.containers[ci]];
-      const cLo = isH ? c.x : c.y;
-      const cHi = isH ? c.x + c.width : c.y + c.height;
-      const crossLo = isH ? c.y : c.x;
-      const crossHi = isH ? c.y + c.height : c.x + c.width;
-      if (tr <= crossLo + ORTHOGONAL_EPSILON || tr >= crossHi - ORTHOGONAL_EPSILON) {
-        continue;
-      }
-      if (lo < cLo - ORTHOGONAL_EPSILON && hi > cLo + ORTHOGONAL_EPSILON) {
-        count += 1;
-      }
-      if (lo < cHi - ORTHOGONAL_EPSILON && hi > cHi + ORTHOGONAL_EPSILON) {
-        count += 1;
-      }
-    }
-  }
-  return count;
-}
-
-/**
- * Collapse unnecessary monotone staircase jogs (`<= 120px`) between two parallel same-direction
- * skeleton rails (e.g. where a MER channel midpoint rail terminates above a shorter table or where
- * stacked tables differ slightly in width) into a single straight segment whenever strictly
- * obstacle-free, terminal-constraint safe, and non-increasing in container border crossings.
- */
-function collapseSkeletonMicroJogs(
-  scene: RoutingScene,
-  initialPoints: readonly XYPoint[],
-  from: RouteEndpoint,
-  to: RouteEndpoint,
-): XYPoint[] {
-  let pts = initialPoints.map((p) => ({ x: p.x, y: p.y }));
-  if (pts.length < 6) {
-    return pts;
-  }
-  const fromEnt = isPointEndpoint(from) ? -1 : from.entityIndex;
-  const toEnt = isPointEndpoint(to) ? -1 : to.entityIndex;
-  let curContainerCrossings = countPolylineContainerCrossings(scene, pts);
-
-  const segAxisDir = (a: XYPoint, b: XYPoint): { axis: Axis; dir: 1 | -1; len: number } | null => {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    if (Math.abs(dy) <= ORTHOGONAL_EPSILON && Math.abs(dx) > ORTHOGONAL_EPSILON) {
-      return { axis: 'x', dir: dx > 0 ? 1 : -1, len: Math.abs(dx) };
-    }
-    if (Math.abs(dx) <= ORTHOGONAL_EPSILON && Math.abs(dy) > ORTHOGONAL_EPSILON) {
-      return { axis: 'y', dir: dy > 0 ? 1 : -1, len: Math.abs(dy) };
-    }
-    return null;
-  };
-
-  let progress = true;
-  let guard = 0;
-  while (progress && guard < 8 && pts.length >= 6) {
-    progress = false;
-    guard += 1;
-    // Only collapse strictly interior micro-jogs (leaving terminal face ports untouched).
-    for (let k = 2; k + 3 < pts.length; k += 1) {
-      const sPrev = segAxisDir(pts[k - 1], pts[k]);
-      const sJog = segAxisDir(pts[k], pts[k + 1]);
-      const sNext = segAxisDir(pts[k + 1], pts[k + 2]);
-      if (!sPrev || !sJog || !sNext) {
-        continue;
-      }
-      if (sPrev.axis !== sNext.axis || sPrev.dir !== sNext.dir || sJog.axis === sPrev.axis) {
-        continue;
-      }
-      if (sJog.len < 0.5 || sJog.len > MAX_MICRO_JOG_PX) {
-        continue;
-      }
-
-      const mainAxis = sPrev.axis;
-      const trackPrev = mainAxis === 'x' ? pts[k].y : pts[k].x;
-      const trackNext = mainAxis === 'x' ? pts[k + 1].y : pts[k + 1].x;
-
-      // Try collapsing onto `trackNext` (moving `sPrev`) or onto `trackPrev` (moving `sNext`).
-      const tryCollapse = (targetTrack: number, movePrev: boolean): XYPoint[] | null => {
-        const cand = pts.map((p) => ({ x: p.x, y: p.y }));
-        if (movePrev) {
-          const beforeSeg = segAxisDir(pts[k - 2], pts[k - 1]);
-          if (!beforeSeg) {
-            return null;
-          }
-          const beforeStart = mainAxis === 'x' ? pts[k - 2].y : pts[k - 2].x;
-          if ((targetTrack - beforeStart) * beforeSeg.dir < (k === 2 ? 4 : 2)) {
-            return null;
-          }
-          if (mainAxis === 'x') {
-            cand[k - 1].y = targetTrack;
-          } else {
-            cand[k - 1].x = targetTrack;
-          }
-          cand.splice(k, 2);
-        } else {
-          const afterSeg = segAxisDir(pts[k + 2], pts[k + 3]);
-          if (!afterSeg) {
-            return null;
-          }
-          const afterEnd = mainAxis === 'x' ? pts[k + 3].y : pts[k + 3].x;
-          if ((afterEnd - targetTrack) * afterSeg.dir < (k + 3 === pts.length - 1 ? 4 : 2)) {
-            return null;
-          }
-          if (mainAxis === 'x') {
-            cand[k + 2].y = targetTrack;
-          } else {
-            cand[k + 2].x = targetTrack;
-          }
-          cand.splice(k, 2);
-        }
-
-        const simp = simplifyOrthogonalPoints(cand);
-        if (simp.length >= pts.length) {
-          return null;
-        }
-        // Verify every segment is obstacle-free and no interior bend touches any face.
-        for (let i = 0; i + 1 < simp.length; i += 1) {
-          const ignA = i === 0 ? fromEnt : -1;
-          const ignB = i + 1 === simp.length - 1 ? toEnt : -1;
-          if (!scene.segmentClear(simp[i], simp[i + 1], ignA, ignB)) {
-            return null;
-          }
-        }
-        for (let bi = 1; bi + 1 < simp.length; bi += 1) {
-          if (scene.bendTouchesAnyFace(simp[bi])) {
-            return null;
-          }
-        }
-        if (countPolylineContainerCrossings(scene, simp) > curContainerCrossings) {
-          return null;
-        }
-        return simp;
-      };
-
-      const optA = tryCollapse(trackNext, true);
-      const optB = tryCollapse(trackPrev, false);
-      const chosen = optA ?? optB;
-      if (chosen) {
-        pts = chosen;
-        curContainerCrossings = countPolylineContainerCrossings(scene, pts);
-        progress = true;
-        break;
-      }
-    }
-  }
-  return pts;
-}
 
 function splitRailAroundObstacles(
   scene: RoutingScene,
@@ -3230,7 +3139,22 @@ function evaluateWalkTrueCost(
   let routeLen = 0;
   let bends = 0;
   let runLen = 0;
+  let curVert = -1;
+  let curDir = -1;
+  let prevAxisDir = -1;
+  let entryStraightOcc = 0;
+  const vertX = world.vertX;
+  const vertY = world.vertY;
+  if (walk.length >= 2) {
+    const u0 = edgeU[walk[0]];
+    const v0 = edgeV[walk[0]];
+    const u1 = edgeU[walk[1]];
+    const v1 = edgeV[walk[1]];
+    const shared01 = u0 === u1 || u0 === v1 ? u0 : v0;
+    curVert = u0 === shared01 ? v0 : u0;
+  }
 
+  const wrapSlab = scene.forwardWrapSlab(topo.from, topo.to);
   for (let i = 0; i < walk.length; i += 1) {
     const eid = walk[i];
     if (edgeClearWidth[eid] < 0) {
@@ -3239,6 +3163,15 @@ function evaluateWalkTrueCost(
     const len = edgeLength[eid];
     routeLen += len;
     total += len + edgeNarrowPenalty[eid] + edgeTitlePenalty[eid];
+    if (wrapSlab !== undefined && edgeAxis[eid] !== wrapSlab.axisNum) {
+      const tr = world.edgeTrack[eid];
+      if (
+        tr < wrapSlab.minBack - ORTHOGONAL_EPSILON ||
+        tr > wrapSlab.maxBack + ORTHOGONAL_EPSILON
+      ) {
+        total += BACK_WRAP_PENALTY;
+      }
+    }
 
     const crossed = edgeCrossed[eid];
     if (crossed !== undefined) {
@@ -3256,6 +3189,20 @@ function evaluateWalkTrueCost(
       total += pressure > 0.9 ? (pressure - 0.5) * len * 2.0 + 70 : occ * 3;
     }
 
+    let nextVert = -1;
+    let stepDir = -1;
+    if (curVert >= 0) {
+      nextVert = edgeU[eid] === curVert ? edgeV[eid] : edgeU[eid];
+      stepDir =
+        edgeAxis[eid] === 0
+          ? vertX[nextVert] > vertX[curVert]
+            ? 0
+            : 2
+          : vertY[nextVert] > vertY[curVert]
+            ? 1
+            : 3;
+    }
+
     if (i === 0) {
       runLen = len;
     } else {
@@ -3265,6 +3212,7 @@ function evaluateWalkTrueCost(
       const turned = edgeAxis[eid] !== edgeAxis[prevEid];
       const perpOcc = edgeAxis[eid] === 0 ? vertV[sharedV] : vertH[sharedV];
       const turnOcc = vertTurn[sharedV];
+      const prevEdgeOcc = edgeOcc[prevEid];
       if (turned) {
         total += bends === 0 ? BEND_COST : EXTRA_BEND_COST;
         if (bends === 0 && runLen < 24) {
@@ -3272,14 +3220,25 @@ function evaluateWalkTrueCost(
         } else if (bends > 0 && runLen < 16) {
           total += (16 - runLen) * 6.0;
         }
-        bends += 1;
-        runLen = len;
-        if (perpOcc > 0) {
-          total += 30 * perpOcc;
+        const sureCross =
+          bends >= 1 && stepDir >= 0 && stepDir === prevAxisDir
+            ? sBendSureCross(entryStraightOcc, perpOcc, prevEdgeOcc)
+            : 0;
+        const remPerp = perpOcc - sureCross;
+        if (sureCross > 0) {
+          total += CROSSING_COST * sureCross;
+        }
+        if (remPerp > 0) {
+          total += 30 * remPerp;
         }
         if (turnOcc > 0) {
           total += 12 * turnOcc;
         }
+        prevAxisDir = curDir;
+        const alongNextOcc = edgeAxis[eid] === 0 ? vertH[sharedV] : vertV[sharedV];
+        entryStraightOcc = Math.min(alongNextOcc, occ);
+        bends += 1;
+        runLen = len;
       } else {
         runLen += len;
         if (perpOcc > 0) {
@@ -3288,8 +3247,17 @@ function evaluateWalkTrueCost(
         if (turnOcc > 0) {
           total += TURN_VERTEX_COST * turnOcc;
         }
+        if (entryStraightOcc > 0) {
+          const alongCurOcc = edgeAxis[eid] === 0 ? vertH[sharedV] : vertV[sharedV];
+          entryStraightOcc = Math.min(
+            sBendSureCross(entryStraightOcc, alongCurOcc, prevEdgeOcc),
+            occ,
+          );
+        }
       }
     }
+    curVert = nextVert;
+    curDir = stepDir;
   }
 
   if (bends > 0 && runLen < 24) {
