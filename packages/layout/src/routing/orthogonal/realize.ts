@@ -312,6 +312,55 @@ function syncTravelSpans(plan: OrderingPlan): void {
   }
 }
 
+interface PinnedStub {
+  readonly run: RouteRun;
+  readonly turnRun: RouteRun;
+  readonly anchor: number;
+  readonly anchorEnt: number;
+  readonly outDir: 1 | -1;
+}
+
+function collectPinnedStubs(
+  topologies: readonly (RouteTopology | undefined)[],
+  plan: OrderingPlan,
+  stubAxis: Axis,
+): PinnedStub[] {
+  const stubs: PinnedStub[] = [];
+  for (const run of plan.runs) {
+    if (run.axis !== stubAxis || (run.isFromTerminal && run.isToTerminal)) {
+      continue;
+    }
+    const topo = topologies[run.routeIndex];
+    if (!topo) {
+      continue;
+    }
+    const isEpPinned = (ep: RouteTopology['from']) =>
+      run.adopted ||
+      isPointEndpoint(ep) ||
+      ep.authoredTrack !== undefined ||
+      ep.repairPinTrack !== undefined;
+    let anchor: number;
+    let anchorEnt: number;
+    let turnRunId: number;
+    let outDir: 1 | -1;
+    if (run.isFromTerminal && isEpPinned(topo.from) && run.nextRun >= 0) {
+      anchor = axisStart(run.from, stubAxis);
+      anchorEnt = isPointEndpoint(topo.from) ? -1 : topo.from.entityIndex;
+      turnRunId = run.nextRun;
+      outDir = run.dir;
+    } else if (run.isToTerminal && isEpPinned(topo.to) && run.prevRun >= 0) {
+      anchor = axisStart(run.to, stubAxis);
+      anchorEnt = isPointEndpoint(topo.to) ? -1 : topo.to.entityIndex;
+      turnRunId = run.prevRun;
+      outDir = -run.dir as 1 | -1;
+    } else {
+      continue;
+    }
+    stubs.push({ run, turnRun: plan.runs[turnRunId], anchor, anchorEnt, outDir });
+  }
+  return stubs;
+}
+
 /**
  * Prevent head-on collinear overlap between two opposite-going pinned terminal stubs on the exact
  * same fixed track (e.g. side-by-side ERD/ClassBox rows leaving facing walls at the same Y):
@@ -323,54 +372,12 @@ function resolveOpposingPinnedStubOrder(
   topologies: readonly (RouteTopology | undefined)[],
   plan: OrderingPlan,
 ): void {
-  interface PinnedStub {
-    readonly run: RouteRun;
-    readonly turnRun: RouteRun;
-    readonly anchor: number;
-    readonly outDir: 1 | -1;
-  }
-  const byAxis: [PinnedStub[], PinnedStub[]] = [[], []];
-  for (const run of plan.runs) {
-    if (run.adopted || (run.isFromTerminal && run.isToTerminal)) {
-      continue;
-    }
-    const topo = topologies[run.routeIndex];
-    if (!topo) {
-      continue;
-    }
-    let anchor: number;
-    let turnRunId: number;
-    let outDir: 1 | -1;
-    if (
-      run.isFromTerminal &&
-      (isPointEndpoint(topo.from) || topo.from.authoredTrack !== undefined) &&
-      run.nextRun >= 0
-    ) {
-      anchor = axisStart(run.from, run.axis);
-      turnRunId = run.nextRun;
-      outDir = run.dir;
-    } else if (
-      run.isToTerminal &&
-      (isPointEndpoint(topo.to) || topo.to.authoredTrack !== undefined) &&
-      run.prevRun >= 0
-    ) {
-      anchor = axisStart(run.to, run.axis);
-      turnRunId = run.prevRun;
-      outDir = -run.dir as 1 | -1;
-    } else {
-      continue;
-    }
-    const turnRun = plan.runs[turnRunId];
-    if (turnRun.adopted || turnRun.isFromTerminal || turnRun.isToTerminal) {
-      continue;
-    }
-    byAxis[run.axis === 'x' ? 0 : 1].push({ run, turnRun, anchor, outDir });
-  }
-
   let changed = false;
-  for (let ai = 0; ai < 2; ai += 1) {
-    const stubs = byAxis[ai];
-    const axis: Axis = ai === 0 ? 'x' : 'y';
+  for (const axis of ['x', 'y'] as const) {
+    const stubs = collectPinnedStubs(topologies, plan, axis).filter(
+      ({ run, turnRun }) =>
+        !run.adopted && !turnRun.adopted && !turnRun.isFromTerminal && !turnRun.isToTerminal,
+    );
     for (let i = 0; i < stubs.length; i += 1) {
       for (let j = i + 1; j < stubs.length; j += 1) {
         const a = stubs[i];
@@ -410,6 +417,66 @@ function resolveOpposingPinnedStubOrder(
   }
   if (changed) {
     syncTravelSpans(plan);
+  }
+}
+
+/**
+ * Emit high-priority QP separation edges between the perpendicular turn runs of two opposite-going
+ * pinned terminal stubs that share the same fixed track and face each other across open space.
+ * Without this, two turn runs whose travel spans only touch at the shared stub track have zero
+ * visibility overlap and QP can slide one past the other into head-on collinear ink.
+ */
+function addOpposingPinnedStubSeparations(
+  scene: RoutingScene,
+  topologies: readonly (RouteTopology | undefined)[],
+  plan: OrderingPlan,
+  axis: Axis,
+  localOfVar: ReadonlyMap<number, number>,
+  variables: readonly QpVariable[],
+  separations: QpSeparation[],
+): void {
+  const stubAxis: Axis = axis === 'x' ? 'y' : 'x';
+  const stubs = collectPinnedStubs(topologies, plan, stubAxis);
+  for (let i = 0; i < stubs.length; i += 1) {
+    for (let j = i + 1; j < stubs.length; j += 1) {
+      const a = stubs[i];
+      const b = stubs[j];
+      if (
+        a.run.routeIndex === b.run.routeIndex ||
+        a.outDir === b.outDir ||
+        (a.run.adopted && b.run.adopted) ||
+        Math.abs(a.run.track - b.run.track) > 0.5
+      ) {
+        continue;
+      }
+      const lo = a.outDir > 0 ? a : b;
+      const hi = a.outDir > 0 ? b : a;
+      if (lo.anchor >= hi.anchor - ORTHOGONAL_EPSILON) {
+        continue;
+      }
+      const bLocal = localOfVar.get(plan.varOfRun[lo.turnRun.id]);
+      const aLocal = localOfVar.get(plan.varOfRun[hi.turnRun.id]);
+      if (bLocal === undefined || aLocal === undefined || bLocal === aLocal) {
+        continue;
+      }
+      const vLo = variables[bLocal];
+      const vHi = variables[aLocal];
+      if ((vLo.pinned && vHi.pinned) || vLo.lower > vHi.upper + ORTHOGONAL_EPSILON) {
+        continue;
+      }
+      const stubTrack = (lo.run.track + hi.run.track) * 0.5;
+      if (
+        !scene.segmentClear(
+          axisPoint(stubAxis, lo.anchor, stubTrack),
+          axisPoint(stubAxis, hi.anchor, stubTrack),
+          lo.anchorEnt,
+          hi.anchorEnt,
+        )
+      ) {
+        continue;
+      }
+      separations.push({ before: bLocal, after: aLocal, gap: MIN_RUN_GAP_PX, priority: 3 });
+    }
   }
 }
 
@@ -685,6 +752,15 @@ function solveAxisPass(
       separations.push({ before: bLocal, after: aLocal, gap: e.gap, priority: e.priority });
     }
   }
+  addOpposingPinnedStubSeparations(
+    scene,
+    topologies,
+    plan,
+    axis,
+    localOfVar,
+    variables,
+    separations,
+  );
 
   const alignments: QpAlignmentSpring[] = [];
   const mirrors: QpMirrorSpring[] = [];

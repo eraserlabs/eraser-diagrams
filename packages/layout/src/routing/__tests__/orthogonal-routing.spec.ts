@@ -992,6 +992,40 @@ describe('orthogonal channel-skeleton routing', () => {
       }
     }
   });
+
+  it('prevents head-on overlap between opposite-going authored-pin stubs on the same track', () => {
+    const entities: LayoutEntity[] = [
+      { id: 'leftSrc', x: 0, y: 200, width: 150, height: 90 },
+      { id: 'topDst', x: 400, y: 0, width: 140, height: 90 },
+      { id: 'rightSrc', x: 700, y: 25, width: 220, height: 50 },
+      { id: 'botDst', x: 400, y: 400, width: 140, height: 90 },
+    ];
+    // Both routes enter opposing vertical faces pinned at x = 470 (topDst:down y=90, botDst:up y=400).
+    // Route 0 also has a pinned horizontal leg at y = 268 (> midpoint 245); QP must keep Route 1's
+    // horizontal leg below y = 268 rather than pulling it up to the gap midpoint into head-on overlap.
+    const requests: OrthogonalRoutingRequest[] = [
+      {
+        requestIndex: 0,
+        from: { entityIndex: 0, face: 'right', authoredTrack: 268 },
+        to: { entityIndex: 1, face: 'down', authoredTrack: 470 },
+      },
+      {
+        requestIndex: 1,
+        from: { entityIndex: 2, face: 'right', authoredTrack: 58 },
+        to: { entityIndex: 3, face: 'up', authoredTrack: 470 },
+      },
+    ];
+    for (const mode of ['fast', 'commit'] as const) {
+      const res = executeOrthogonalRouting(makeManager(entities), requests, { mode });
+      expect(res.failedRequestIndexes).toEqual([]);
+      expect(routesAvoidObstacles(res.routes, entities, requests)).toBe(true);
+      const r0 = res.routes[0];
+      const r1 = res.routes[1];
+      const r0YAt470 = r0[r0.length - 2].y;
+      const r1YAt470 = r1[r1.length - 2].y;
+      expect(r0YAt470).toBeLessThanOrEqual(r1YAt470 - 4);
+    }
+  });
 });
 
 function countProperCrossings(a: readonly XYPoint[], b: readonly XYPoint[]): number {
