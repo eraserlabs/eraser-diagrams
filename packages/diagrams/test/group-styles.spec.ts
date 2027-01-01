@@ -122,9 +122,8 @@ for (const tag of ['Group', 'Lane', 'Pool']) {
       } else if (entity.title.width === 'snug') {
         expect(css.titleBorder).toEqual(['1px', '1px', '1px', '1px']);
       } else {
-        expect(css.titleBorder).toEqual(
-          tag === 'Group' ? ['0px', '0px', '1px', '0px'] : ['0px', '1px', '0px', '0px'],
-        );
+        // a full Pool or Lane band has its header line whatever its `border`
+        expect(css.titleBorder).toEqual(['0px', '0px', tag === 'Group' ? '1px' : '0px', '0px']);
       }
     }
     await testInfo.attach(`${tag}-styles`, {
@@ -432,7 +431,87 @@ test('pools divide their own lanes in spatial order and leave the outer edges op
   await runPayload(page, payload);
   const dividers = (id: string) =>
     page.locator(`[data-mdp-id="${id}"] [data-part="lane-dividers"]`);
-  await expect(dividers('rows')).toHaveAttribute('d', 'M40 80L280 80 M40 160L280 160');
-  await expect(dividers('columns')).toHaveAttribute('d', 'M140 40L140 240');
+  // the dashes start at the line after the pool's name
+  const headerLine = (id: string) =>
+    page.locator(`[data-mdp-id="${id}"] [data-part="header-line"]`).getAttribute('d');
+  const [, left] = /^M([\d.]+) 0L/.exec((await headerLine('rows'))!)!;
+  const [, top] = /^M0 ([\d.]+)L/.exec((await headerLine('columns'))!)!;
+  await expect(dividers('rows')).toHaveAttribute('d', `M${left} 80L280 80 M${left} 160L280 160`);
+  await expect(dividers('columns')).toHaveAttribute('d', `M140 ${top}L140 240`);
   await expect(dividers('single')).toHaveAttribute('d', '');
+});
+
+test('rules off pool and lane names at their drawn header bands', async ({ page }) => {
+  const box = (tag: string, id: string, x: number, y: number, width: number, height: number) => ({
+    tag,
+    id,
+    x,
+    y,
+    width,
+    height,
+    title: { text: id },
+  });
+  const { payload } = await buildPayload({
+    entities: [
+      { ...box('Pool', 'pool', 20, 20, 400, 240), borderColor: '#336699' },
+      { ...box('Lane', 'filled', 62, 20, 358, 120), containerId: 'pool', bgColor: '#ffeecc' },
+      {
+        ...box('Lane', 'large', 62, 140, 358, 120),
+        containerId: 'pool',
+        title: { text: 'large', fontSize: 24 },
+      },
+      { ...box('Pool', 'empty', 460, 20, 300, 120) },
+      { ...box('Lane', 'lone', 460, 160, 300, 100), color: '#aa3300' },
+      { ...box('Pool', 'columns', 20, 300, 400, 240), orientation: 'vertical' },
+      {
+        ...box('Lane', 'left', 20, 342, 200, 198),
+        containerId: 'columns',
+        orientation: 'vertical',
+      },
+      {
+        ...box('Lane', 'right', 220, 342, 200, 198),
+        containerId: 'columns',
+        orientation: 'vertical',
+      },
+    ],
+    connections: [],
+  });
+  await runPayload(page, payload);
+  const drawn = (id: string) =>
+    page.locator(`[data-mdp-id="${id}"]`).evaluate((host) => {
+      const origin = host.getBoundingClientRect();
+      const band = host.querySelector('[data-part="title"]')!.getBoundingClientRect();
+      const path = host.querySelector('[data-part="header-line"]')!;
+      const line = path.getBoundingClientRect();
+      return {
+        band: [band.right - origin.left, band.bottom - origin.top],
+        line: [line.left, line.top, line.right, line.bottom].map(
+          (at, i) => at - (i % 2 ? origin.top : origin.left),
+        ),
+        stroke: getComputedStyle(path).stroke,
+      };
+    });
+
+  const pool = await drawn('pool');
+  expect(pool.line).toEqual([pool.band[0], 0, pool.band[0], 240]);
+  expect(pool.stroke).toBe('rgb(51, 102, 153)');
+  // both lanes rule at the deeper of their names, in the pool's color
+  const large = await drawn('large');
+  const filled = await drawn('filled');
+  expect(large.band[0]).toBeGreaterThan(filled.band[0]!);
+  expect(large.line).toEqual([large.band[0], 0, large.band[0], 120]);
+  expect(filled.line).toEqual(large.line);
+  expect([large.stroke, filled.stroke]).toEqual([pool.stroke, pool.stroke]);
+
+  const empty = await drawn('empty');
+  expect(empty.line).toEqual([empty.band[0], 0, empty.band[0], 120]);
+  const lone = await drawn('lone');
+  expect(lone.line).toEqual([lone.band[0], 0, lone.band[0], 100]);
+  expect(lone.stroke).toBe('rgb(170, 51, 0)');
+
+  const columns = await drawn('columns');
+  expect(columns.line).toEqual([0, columns.band[1], 400, columns.band[1]]);
+  const left = await drawn('left');
+  expect(left.line).toEqual([0, left.band[1], 200, left.band[1]]);
+  expect((await drawn('right')).line).toEqual(left.line);
 });

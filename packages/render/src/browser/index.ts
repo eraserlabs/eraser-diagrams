@@ -1,9 +1,15 @@
-import { poolLaneDividerPath, poolLaneDividers } from '@eraserlabs/layout/poolLaneDividers';
+import {
+  poolLaneDividerPath,
+  poolLaneDividers,
+  type SwimlaneBox,
+  swimlaneHeaderLines,
+  swimlaneHeaderSize,
+} from '@eraserlabs/layout/poolLaneDividers';
 import type { ResolvedElement, ResolvedEntity } from '@eraserlabs/protocol';
 import type { SceneLayout } from '@eraserlabs/render';
 import { endpointLabelsOf, externalTextOf, portsOf, routeScene } from './route.js';
 import { createFillEngine } from './fill.js';
-import { injectStyles, mountScene } from './mount.js';
+import { injectStyles, type MountedElement, mountScene } from './mount.js';
 import {
   measureIntrinsics,
   measureScene,
@@ -137,25 +143,43 @@ async function run(request: RunRequest): Promise<RunResult> {
     );
   }
   applyLayout(scene, mounted, layout, containmentZIndex(all), measures);
-  const dividers = poolLaneDividers(
-    entities.flatMap((entity) => {
-      const box = layout.boxes[entity.id];
-      return box && (entity.tag === 'Pool' || entity.tag === 'Lane')
-        ? [
-            {
-              ...box,
-              id: entity.id,
-              tag: entity.tag,
-              containerId: entity.containerId ?? null,
-              orientation:
-                entity.props['orientation'] === 'vertical'
-                  ? ('vertical' as const)
-                  : ('horizontal' as const),
-            },
-          ]
-        : [];
-    }),
-  );
+  drawSwimlaneLines(entities, mounted, measures, layout);
+  attachContainerContent(all, measures, layout);
+
+  return { measures, layout };
+}
+
+/** The dashed lines between a pool's lanes, and the solid line after each pool's and lane's name. */
+function drawSwimlaneLines(
+  entities: ResolvedEntity[],
+  mounted: MountedElement[],
+  measures: ElementMeasure[],
+  layout: SceneLayout,
+): void {
+  const titles = new Map(measures.map(({ id, parts }) => [id, parts['title']?.[0]]));
+  const boxes = entities.flatMap((entity): SwimlaneBox[] => {
+    const box = layout.boxes[entity.id];
+    if (!box || (entity.tag !== 'Pool' && entity.tag !== 'Lane')) {
+      return [];
+    }
+    const orientation = entity.props['orientation'] === 'vertical' ? 'vertical' : 'horizontal';
+    const title = entity.props['title'] as
+      { width?: string; text?: string; icon?: string } | undefined;
+    const drawn = title?.text?.trim() || title?.icon ? titles.get(entity.id) : undefined;
+    return [
+      {
+        ...box,
+        id: entity.id,
+        tag: entity.tag,
+        containerId: entity.containerId ?? null,
+        orientation,
+        ...(drawn && { headerSize: swimlaneHeaderSize(drawn, orientation, title?.width) }),
+      },
+    ];
+  });
+  const dividers = poolLaneDividers(boxes);
+  const headerLines = swimlaneHeaderLines(boxes);
+  const propsOf = new Map(entities.map(({ id, props }) => [id, props]));
   for (const { id, wrapper } of mounted) {
     const segments = dividers.get(id);
     if (segments) {
@@ -163,10 +187,16 @@ async function run(request: RunRequest): Promise<RunResult> {
         .querySelector('[data-part="lane-dividers"]')
         ?.setAttribute('d', poolLaneDividerPath(segments));
     }
+    const line = headerLines.get(id);
+    const path = line && wrapper.querySelector('[data-part="header-line"]');
+    if (path) {
+      path.setAttribute('d', poolLaneDividerPath([line]));
+      if (line.borderOf !== id) {
+        const { borderColor, color } = propsOf.get(line.borderOf) ?? {};
+        path.setAttribute('stroke', String(borderColor ?? color ?? 'var(--er-text)'));
+      }
+    }
   }
-  attachContainerContent(all, measures, layout);
-
-  return { measures, layout };
 }
 
 /**

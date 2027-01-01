@@ -93,6 +93,10 @@
         >{{title.text}}</span
       >
     </header>
+    <svg class="er-swimlane__lines" width="100%" height="100%" aria-hidden="true">
+      <path data-part="header-line"
+        d="{{headerLinePath}}" fill="none" stroke="{{headerLineColor}}" />
+    </svg>
     <span data-use="Badge" data-props="badge" data-if="badge"></span>
   </section>
 </template>

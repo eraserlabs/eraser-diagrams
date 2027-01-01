@@ -162,9 +162,8 @@
 }
 /* The group outline's watercolor treatment lives in base.style.css (the unscoped grouplike
    channel); the title rules below extend it to the underline and the snug box. */
-/* `border` semantics by width: snug draws a box AROUND the title; full draws the line UNDER the
-   band and never side/top edges (the group's own border is the band's outline). border:false
-   renders no title border at all — paint, if any, stands alone. */
+/* `border` semantics by width: snug draws a box AROUND the title; full raises the band's surface.
+   The line after a full band is the header line, drawn with any `border`. */
 .er-grouplike[data-title-width='snug'][data-title-border='true']
   .er-grouplike__title {
   border: 1px solid var(--er-stroke);
@@ -178,32 +177,12 @@
   box-sizing: border-box;
   max-width: 100%;
 }
-.er-grouplike[data-title-width='full'][data-title-border='true']
-  .er-grouplike__title {
-  border-bottom: 1px solid var(--er-stroke);
-}
 /* Watercolor titles: same overlay trick — the crisp line/box goes transparent and a blurred
    twin takes its place, so title borders age exactly like the group outline. */
 .er-grouplike[data-style='watercolor'][data-title-border='true']
   .er-grouplike__title {
   position: absolute;
   border-color: transparent;
-}
-.er-grouplike[data-style='watercolor'][data-title-width='full'][data-title-border='true']
-  .er-grouplike__title::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 1px;
-  background: color-mix(
-    in srgb,
-    var(--er-stroke) var(--er-wc-border-alpha, 45%),
-    transparent
-  );
-  filter: blur(var(--er-wc-border-blur, 0.7px));
-  pointer-events: none;
 }
 .er-grouplike[data-style='watercolor'][data-title-width='snug'][data-title-border='true']
   .er-grouplike__title::after {
@@ -249,10 +228,9 @@
 
 /* BPMN side title (default horizontal swimlane). The band is absolutely positioned, so it never
    reflows anything: child entities are scene nodes, not DOM children. The chip model survives with
-   its axes rotated — `snug` hugs the text, `full` spans the container's height with its underline
-   moved to the band's right edge — and the default alignment is vertically centered, the BPMN
-   convention. When `orientation: 'vertical'` is set, the top horizontal band rules above apply
-   instead. Byte-identical across Lane/Pool. */
+   its axes rotated — `snug` hugs the text, `full` spans the container's height — and the default
+   alignment is vertically centered, the BPMN convention. When `orientation: 'vertical'` is set, the
+   top horizontal band rules above apply instead. Byte-identical across Lane/Pool. */
 .er-grouplike:where(:not([data-orientation='vertical'])) .er-grouplike__title {
   position: absolute;
   top: 7.5px;
@@ -292,24 +270,6 @@
   padding: 12.5px 8px;
   border-radius: 5px 0 0 5px;
   justify-content: center;
-}
-.er-grouplike:where(
-    :not([data-orientation='vertical'])
-  )[data-title-width='full'][data-title-border='true']
-  .er-grouplike__title {
-  border-bottom: none;
-  border-right: 1px solid var(--er-stroke);
-}
-.er-grouplike:where(
-    :not([data-orientation='vertical'])
-  )[data-style='watercolor'][data-title-width='full'][data-title-border='true']
-  .er-grouplike__title::after {
-  top: 0;
-  bottom: 0;
-  left: auto;
-  right: -1px;
-  width: 1px;
-  height: auto;
 }
 
 /* Authored geometry uses native borders so four independent corner radii and arbitrary
@@ -384,6 +344,18 @@
   .er-grouplike__title {
   border-top-left-radius: inherit;
   border-top-right-radius: inherit;
+}
+
+/* The header line and a pool's lane dividers, in the container's own coordinates: from the outside of
+   its border, and past its box where the header line of a lane reaches the end of the pool. */
+.er-swimlane__lines {
+  position: absolute;
+  top: calc(-1 * var(--er-border-width));
+  left: calc(-1 * var(--er-border-width));
+  overflow: visible;
+  color: var(--er-stroke);
+  stroke: currentColor;
+  pointer-events: none;
 }
 
 /* A lane title labels a region of its pool. Only an authored title treatment paints a band. */
